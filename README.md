@@ -1,7 +1,9 @@
 # Random Shell Scripts
 
-* `git-ignore-list` - Lists `.gitignore` patterns and where they are used, to
-  help identify configuration files you might need to back up.
+* `git-ignore-list` - Lists the files that Git ignores in the repositories
+  under a directory, with their size, to find those worth backing up (e.g.
+  `.env` files, or what is in an ignored `tmp/` directory). What can be rebuilt,
+  like `node_modules`, is skipped. Run `git-ignore-list --help` for details.
 * `git-unpushed` - Lists what would be lost from the Git repositories
   under a directory if the machine died with no backup: uncommitted changes,
   untracked files, stashes, and commits that are on no remote outside the

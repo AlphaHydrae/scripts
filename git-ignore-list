@@ -1,89 +1,352 @@
 #!/usr/bin/env bash
-set -e
+# Lists the files that Git ignores in the repositories under one or more
+# directories, to find those worth backing up before losing this machine.
+# Runs with Bash 3.2 (macOS) and later.
 
-BOLD=1
-COLOR_ENABLED=1
+set -o pipefail
 
-echo
-echo "Creating temporary directory..."
+readonly BOLD=1
+readonly GREEN=32
+readonly YELLOW=33
+readonly FOUND=1
+readonly ERROR=2
+# Entries listed per directory, without --verbose.
+readonly MAX_ENTRIES=20
 
-dir="$PWD"
-tmp_dir="$(mktemp -d -t git-ignore-list.XXX)"
+# Names of files and directories that can be rebuilt, not listed by default.
+DEFAULT_SKIP=(
+  .DS_Store Thumbs.db '*.swp' '*.pyc' '*.class' '*.o'
+  node_modules bower_components vendor .venv venv __pycache__ .tox
+  .pytest_cache .mypy_cache .ruff_cache .gradle target build dist .next .nuxt
+  .svelte-kit .parcel-cache .turbo .cache .sass-cache .eslintcache coverage
+  .nyc_output .terraform
+)
 
-function cleanup {
-  echo "Cleaning up..."
-  test -d "$tmp_dir" && rm -fr "$tmp_dir"
-  echo
+config_file="${XDG_CONFIG_HOME:-${HOME}/.config}/git-ignore-list/skip"
+
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTION]... [DIR]...
+
+Lists the files and directories that Git ignores (with .gitignore files,
+.git/info/exclude and core.excludesFile) in the repositories under each DIR (the
+current directory by default), submodules and linked worktrees included, with
+their size, to find those worth backing up.
+
+The inside of ignored directories is listed too, as deep as --depth says, up
+to ${MAX_ENTRIES} entries per directory. Repositories inside them are only named: they
+are listed on their own.
+
+Files and directories that can be rebuilt (e.g. node_modules) are skipped, by
+name. The names are shell patterns:
+
+$(printf '%s\n' "${DEFAULT_SKIP[*]}" | fold -s -w 76 | sed 's/ *$//; s/^/  /')
+
+$(display_path "$config_file") adds names, one per line (# starts a comment), or
+removes one of these with !<name>.
+
+Options:
+  -d, --depth N    list N levels inside ignored directories (default: 1; 0 lists
+                   none)
+  -s, --skip NAME  also skip NAME (can be repeated)
+      --no-skip    skip nothing
+  -q, --quiet      list only the repositories with ignored files
+  -v, --verbose    list all entries, the skipped ones too, and the rule that
+                   ignores each file
+      --no-color   do not use colors (the default when the output is not a
+                   terminal, or when NO_COLOR is set)
+  -h, --help       show this help, then exit
+
+Exit status: 0 if nothing is ignored (but skipped files), 1 if something is, 2
+on errors.
+EOF
 }
 
-trap cleanup EXIT
-
-function save_ignores() {
-  file="$1"
-
-  OLD_IFS="$IFS"
-  IFS=$'\n'
-  for git_ignore_line in $(cat "$file"|grep -v -e '^#'|sed '/^ *$/d'); do
-    IFS="$OLD_IFS"
-
-    # Ignore negations.
-    [[ "$git_ignore_line" =~ ^! ]] && continue
-
-    echo -e "$git_ignore_line\t$file" >> "$tmp_dir/data.txt"
-
-    IFS=$'\n'
-  done
-  IFS="$OLD_IFS"
+fail_usage() {
+  echo "$(basename "$0"): $*" >&2
+  echo "Try '$(basename "$0") --help'." >&2
+  exit "$ERROR"
 }
 
-function color() {
-  if [ -z "$COLOR_ENABLED" ]; then
-    shift
-    echo -n "$@"
-  else
-    COLOR="$1"
-    shift
-    echo -en "\033[${COLOR}m$@\033[0m"
-  fi
+# Prints <path> with ~ for the home directory.
+display_path() {
+  case "$1" in
+    "$HOME"/*) printf '~/%s' "${1#"$HOME"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
 }
 
-export -f save_ignores
-export dir="$dir"
-export tmp_dir="$tmp_dir"
+depth=1
+quiet=""
+verbose=""
+use_color=""
+use_skip=1
+skip=("${DEFAULT_SKIP[@]}")
+extra_skip=()
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  use_color=1
+fi
 
-echo "Finding .gitignore files..."
-find "$dir" -name ".gitignore" \
-  -not -path "*/bower_components/*" \
-  -not -path "*/vendor/*" \
-  -not -path "*/node_modules/*" \
-  -not -path "*/modules/*" \
-  -not -path "*/platforms/*" \
-  -not -path "*/plugins/*" \
-  -not -path "*/laravel/*" \
-  -exec bash -c 'save_ignores "$0"' {} \;
-
-old_ifs="$IFS"
-IFS=$'\n'
-
-previous_ignore_line=
-
-for line in $(cat "$tmp_dir/data.txt"|sort); do
-
-  old_ifs_2="$IFS"
-  IFS=$'\t'
-  read ignore_line file <<< "$(echo "$line")"
-
-  if [ "$ignore_line" != "$previous_ignore_line" ]; then
-    echo
-    echo "$( color $BOLD $ignore_line )"
-    previous_ignore_line="$ignore_line"
-  fi
-
-  echo "$file"
-
-  IFS="$old_ifs_2"
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
+      ;;
+    -d | --depth)
+      [ $# -gt 1 ] || fail_usage "$1 needs a number"
+      depth="$2"
+      shift
+      ;;
+    --depth=*) depth="${1#--depth=}" ;;
+    -s | --skip)
+      [ $# -gt 1 ] || fail_usage "$1 needs a name"
+      extra_skip+=("$2")
+      shift
+      ;;
+    --skip=*) extra_skip+=("${1#--skip=}") ;;
+    --no-skip) use_skip="" ;;
+    -q | --quiet) quiet=1 ;;
+    -v | --verbose) verbose=1 ;;
+    --no-color) use_color="" ;;
+    --)
+      shift
+      break
+      ;;
+    -?*) fail_usage "unknown option: $1" ;;
+    *) break ;;
+  esac
+  shift
 done
+case "$depth" in
+  "" | *[!0-9]*) fail_usage "invalid depth: ${depth}" ;;
+esac
+[ $# -gt 0 ] || set -- .
 
-echo
+# Removes <name> from the skip list.
+unskip() {
+  local name
+  local -a kept=()
+  for name in "${skip[@]}"; do
+    [ "$name" = "$1" ] || kept+=("$name")
+  done
+  skip=("${kept[@]}")
+}
 
-IFS="$old_ifs"
+if [ -z "$use_skip" ]; then
+  skip=()
+else
+  if [ -f "$config_file" ]; then
+    while IFS= read -r line || [ -n "$line" ]; do
+      line="${line%$'\r'}"
+      case "$line" in
+        "" | "#"*) ;;
+        "!"*) unskip "${line#!}" ;;
+        *) skip+=("$line") ;;
+      esac
+    done <"$config_file"
+  fi
+  skip+=("${extra_skip[@]}")
+fi
+
+# Variables that would make every command use the same repository, e.g. when
+# run from a Git hook.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES
+
+exit_status=0
+here="$(pwd -P)"
+
+paint() {
+  if [ -n "$use_color" ]; then
+    printf '\033[%sm%s\033[0m' "$1" "$2"
+  else
+    printf '%s' "$2"
+  fi
+}
+
+error() {
+  echo "$(basename "$0"): $*" >&2
+  exit_status="$ERROR"
+}
+
+# Prints <path>, relative to the current directory if it is under it.
+display() {
+  case "$1" in
+    "$here") printf '.' ;;
+    "$here"/*) printf '%s' "${1#"$here"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
+
+# Prints the physical absolute path of directory <dir>.
+absolute() {
+  (cd -- "$1" 2>/dev/null && pwd -P)
+}
+
+# Whether <name> is on the skip list.
+is_skipped() {
+  local pattern
+  for pattern in "${skip[@]}"; do
+    # shellcheck disable=SC2254 # The patterns are globs.
+    case "$1" in $pattern) return 0 ;; esac
+  done
+  return 1
+}
+
+# Prints the size of <path>, e.g. 4K, 1.2M or 3.0G.
+size() {
+  local kib
+  kib="$(du -sk -- "$1" 2>/dev/null | awk '{ print $1 }')"
+  if [ -z "$kib" ]; then
+    printf '?'
+    return
+  fi
+  LC_ALL=C awk -v k="$kib" 'BEGIN {
+    if (k < 1024) printf "%dK", k
+    else if (k < 1048576) printf "%.1fM", k / 1024
+    else printf "%.1fG", k / 1048576
+  }'
+}
+
+# Appends a line to body: <size> <level> <text>.
+add_line() {
+  local indent="" i
+  for ((i = 0; i < $2; i++)); do indent+="  "; done
+  body+="$(printf '%8s  %s%s' "$1" "$indent" "$3")"$'\n'
+}
+
+# Appends an entry to body, and the inside of a directory. Returns 1 if it is
+# skipped. Arguments: <worktree> <path> <name> <level> <depth> [<rule>]. <path>
+# is relative to <worktree>, and ends with / for a directory.
+add_entry() {
+  local worktree="$1" path="$2" name="$3" level="$4" levels="$5" rule="${6:-}"
+  local base="${path%/}"
+  base="${base##*/}"
+
+  if is_skipped "$base"; then
+    [ -z "$verbose" ] || add_line "" "$level" "${name} (skipped)"
+    return 1
+  fi
+  if [ "${path%/}" != "$path" ] && [ -e "${worktree}/${path}.git" ]; then
+    add_line "" "$level" "${name} (repository, listed on its own)"
+    return
+  fi
+  add_line "$(size "${worktree}/${path}")" "$level" "${name}${rule:+  (${rule})}"
+  if [ "${path%/}" != "$path" ] && [ "$levels" -gt 0 ]; then
+    add_inside "$worktree" "$path" $((level + 1)) $((levels - 1))
+  fi
+}
+
+# Appends the inside of directory <path> to body. Arguments: <worktree> <path>
+# <level> <depth>.
+add_inside() {
+  local worktree="$1" path="$2" level="$3" levels="$4" entry child count=0 more=0
+  local -a entries=()
+
+  while IFS= read -r -d '' entry; do
+    entries+=("${entry#./}")
+  done < <(cd -- "${worktree}/${path}" && find . -mindepth 1 -maxdepth 1 -print0 | sort -z)
+
+  for entry in "${entries[@]}"; do
+    child="${path}${entry}"
+    if [ -d "${worktree}/${child}" ] && [ ! -L "${worktree}/${child}" ]; then
+      child+=/
+    fi
+    if [ -z "$verbose" ] && [ "$count" -ge "$MAX_ENTRIES" ]; then
+      is_skipped "$entry" || more=$((more + 1))
+      continue
+    fi
+    if add_entry "$worktree" "$child" "${child#"$path"}" "$level" "$levels"; then
+      count=$((count + 1))
+    fi
+  done
+  [ "$more" -eq 0 ] || add_line "" "$level" "and ${more} more (see --verbose)"
+}
+
+# Lists the ignored files of <worktree>.
+check_worktree() {
+  local worktree="$1" name entry status=0 summary source line pattern i
+  local -a paths=() rules=()
+  local body="" shown=0 skipped=0
+
+  name="$(display "$worktree")"
+  # Paths that a rule ignores, wherever they are (git ls-files misses those in
+  # untracked directories). A directory whose files are all ignored, but that
+  # no rule ignores, is not listed: its files are.
+  if ! git -C "$worktree" --no-optional-locks status --porcelain -z \
+    --ignored=matching --untracked-files=all >"$scratch"; then
+    error "cannot list the ignored files of ${worktree}"
+    return
+  fi
+  while IFS= read -r -d '' entry; do
+    case "$entry" in "!! "*) ;; *) continue ;; esac
+    entry="${entry#!! }"
+    # Empty directories hold nothing to lose.
+    if [ "${entry%/}" != "$entry" ] &&
+      [ -z "$(cd -- "${worktree}/${entry}" && find . -mindepth 1 -print -quit)" ]; then
+      continue
+    fi
+    paths+=("$entry")
+  done <"$scratch"
+
+  if [ -n "$verbose" ] && [ "${#paths[@]}" -gt 0 ]; then
+    # One rule per path, in the same order: <source> <line> <pattern> <path>.
+    printf '%s\0' "${paths[@]}" |
+      git -C "$worktree" check-ignore --verbose -z --stdin >"$scratch" || status=$?
+    if [ "$status" -ne 0 ]; then
+      error "cannot find the ignore rules of ${worktree}"
+      return
+    fi
+    while IFS= read -r -d '' source && IFS= read -r -d '' line &&
+      IFS= read -r -d '' pattern && IFS= read -r -d '' entry; do
+      rules+=("$(display_path "$source"):${line}: ${pattern}")
+    done <"$scratch"
+  fi
+
+  # Only these count: what is inside them depends on --depth.
+  for ((i = 0; i < ${#paths[@]}; i++)); do
+    if add_entry "$worktree" "${paths[i]}" "${paths[i]}" 0 "$depth" "${rules[i]:-}"; then
+      shown=$((shown + 1))
+    else
+      skipped=$((skipped + 1))
+    fi
+  done
+
+  if [ "$shown" -eq 0 ]; then
+    [ -z "$quiet" ] || return 0
+    summary="$(paint "$GREEN" "nothing ignored")"
+  else
+    [ "$exit_status" -ne 0 ] || exit_status="$FOUND"
+    summary="$(paint "$YELLOW" "${shown} ignored")"
+  fi
+  [ "$skipped" -eq 0 ] || summary+=" (${skipped} skipped)"
+  printf '%s: %s\n' "$(paint "$BOLD" "$name")" "$summary"
+  printf '%s' "$body"
+}
+
+found="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
+scratch="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
+trap 'rm -f -- "$found" "$scratch"' EXIT
+
+# .git directories and files (linked worktrees and submodules). The inside of
+# .git directories is skipped.
+find "$@" -name .git -prune -print0 >"$scratch" ||
+  error "some directories could not be searched"
+sort -z <"$scratch" >"$found" || exit "$ERROR"
+
+while IFS= read -r -d '' path; do
+  dir="$(dirname -- "$path")"
+  worktree="$(absolute "$dir")"
+  top="$(git -C "$dir" rev-parse --show-toplevel 2>/dev/null)" &&
+    top="$(absolute "$top")"
+  if [ -z "$top" ] || [ "$top" != "$worktree" ]; then
+    # E.g. a bare repository named .git.
+    [ "$(git -C "$path" rev-parse --is-bare-repository 2>/dev/null)" != true ] || continue
+    error "${path}: not a valid Git repository"
+    continue
+  fi
+  check_worktree "$worktree"
+done <"$found"
+
+exit "$exit_status"
