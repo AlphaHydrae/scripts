@@ -1,7 +1,7 @@
 #!/usr/bin/env bats
 
 setup() {
-  SCRIPT="${BATS_TEST_DIRNAME}/../git-status-report"
+  SCRIPT="${BATS_TEST_DIRNAME}/../git-unpushed"
   cd "$BATS_TEST_TMPDIR"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
