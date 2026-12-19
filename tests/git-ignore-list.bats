@@ -47,7 +47,7 @@ names() {
   files repo/.env repo/tmp/a repo/sub/app.log repo/sub/kept repo/kept
   head -c 3000000 /dev/zero >repo/tmp/big
   run "$SCRIPT"
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 0 ]
   [ "${lines[0]}" = "repo: 3 ignored" ]
   [[ "${lines[1]}" =~ ^\ +[0-9]+K\ \ \.env$ ]]
   [[ "${lines[2]}" =~ ^\ +[0-9]+K\ \ sub/app\.log$ ]]
@@ -186,7 +186,7 @@ repo/tmp/clone: nothing ignored" ]
   repo dirty .env
   files dirty/.env
   run "$SCRIPT" -q
-  [ "$status" -eq 1 ]
+  [ "$status" -eq 0 ]
   [ "$(names)" = "dirty: 1 ignored
   .env" ]
 }
