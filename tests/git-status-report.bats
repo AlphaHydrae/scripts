@@ -1,0 +1,309 @@
+#!/usr/bin/env bats
+
+setup() {
+  SCRIPT="${BATS_TEST_DIRNAME}/../git-status-report"
+  cd "$BATS_TEST_TMPDIR"
+  export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
+  export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
+  # Submodules from a local path.
+  export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=protocol.file.allow \
+    GIT_CONFIG_VALUE_0=always GIT_CONFIG_KEY_1=init.defaultBranch \
+    GIT_CONFIG_VALUE_1=main
+}
+
+# Creates repository <dir> with one commit, on a remote outside this machine.
+pushed_repo() {
+  git init --quiet "$1"
+  git -C "$1" commit --quiet --allow-empty -m first
+  git -C "$1" remote add origin git@example.com:repo.git
+  git -C "$1" update-ref refs/remotes/origin/main HEAD
+}
+
+commit() {
+  git -C "$1" commit --quiet --allow-empty -m "${2:-commit}"
+}
+
+@test "reports nothing for a repository that is pushed" {
+  pushed_repo repo
+  run "$SCRIPT"
+  [ "$status" -eq 0 ]
+  [ "$output" = "repo: nothing to lose" ]
+}
+
+@test "counts uncommitted changes and untracked files" {
+  pushed_repo repo
+  echo a >repo/a
+  echo b >repo/b
+  git -C repo add a b
+  git -C repo commit --quiet -m files
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  echo changed >repo/a
+  echo staged >repo/b
+  git -C repo add b
+  mkdir repo/new
+  echo c >repo/new/c
+  echo d >repo/d
+  run "$SCRIPT"
+  [ "$status" -eq 1 ]
+  [ "$output" = "repo: 2 uncommitted, 2 untracked" ]
+}
+
+@test "ignores the configuration that hides untracked files" {
+  pushed_repo repo
+  git -C repo config status.showUntrackedFiles no
+  echo a >repo/a
+  run "$SCRIPT"
+  [ "$output" = "repo: 1 untracked" ]
+}
+
+@test "counts changes hidden by assume-unchanged or skip-worktree" {
+  pushed_repo repo
+  echo a >repo/a
+  echo b >repo/b
+  echo c >repo/c
+  git -C repo add a b c
+  git -C repo commit --quiet -m files
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  git -C repo update-index --assume-unchanged a c
+  git -C repo update-index --skip-worktree b
+  echo changed >repo/a
+  echo changed >repo/b
+  run "$SCRIPT"
+  [ "$output" = "repo: 2 hidden by assume-unchanged or skip-worktree" ]
+}
+
+@test "counts stashes" {
+  pushed_repo repo
+  echo a >repo/a
+  git -C repo stash push --quiet --include-untracked
+  echo b >repo/b
+  git -C repo stash push --quiet --include-untracked
+  run "$SCRIPT"
+  [ "$output" = "repo: 2 stashed" ]
+}
+
+@test "counts the commits of a branch that are on no remote" {
+  pushed_repo repo
+  commit repo
+  commit repo
+  run "$SCRIPT"
+  [ "$status" -eq 1 ]
+  [ "$output" = "repo: main ↑2" ]
+}
+
+@test "does not report a branch without upstream whose commits are pushed" {
+  pushed_repo repo
+  git -C repo branch other
+  commit repo
+  git -C repo update-ref refs/remotes/origin/elsewhere HEAD
+  run "$SCRIPT"
+  [ "$output" = "repo: nothing to lose" ]
+}
+
+@test "reports a branch contained in another unpushed branch" {
+  pushed_repo repo
+  commit repo
+  git -C repo branch feature/one
+  commit repo
+  run "$SCRIPT"
+  [ "$output" = "repo: feature/one ↑1, main ↑2" ]
+}
+
+@test "reports every commit of a repository without remote" {
+  git init --quiet repo
+  commit repo
+  commit repo
+  run "$SCRIPT"
+  [ "$output" = "repo: main ↑2" ]
+}
+
+@test "does not count remotes on this machine" {
+  pushed_repo repo
+  commit repo
+  git -C repo remote add backup /somewhere/repo.git
+  git -C repo update-ref refs/remotes/backup/main HEAD
+  git -C repo remote add other file:///somewhere/repo.git
+  git -C repo update-ref refs/remotes/other/main HEAD
+  git -C repo remote add relative ../repo.git
+  git -C repo update-ref refs/remotes/relative/main HEAD
+  run "$SCRIPT"
+  [ "$output" = "repo: main ↑1, 3 local-remote branches ↑1" ]
+}
+
+@test "counts the remotes outside this machine, whatever their URL" {
+  pushed_repo repo
+  git -C repo remote remove origin
+  for url in https://example.com/repo.git ssh://example.com/repo.git \
+    example.com:repo.git git@example.com:path/repo.git; do
+    git -C repo commit --quiet --allow-empty -m commit
+    git -C repo remote add "remote${#url}" "$url"
+    git -C repo update-ref "refs/remotes/remote${#url}/main" HEAD
+    run "$SCRIPT"
+    [ "$output" = "repo: nothing to lose" ]
+  done
+}
+
+@test "groups tags and other refs on no remote" {
+  pushed_repo repo
+  git -C repo tag pushed
+  git -C repo update-ref refs/vm/dev/main HEAD
+  git -C repo checkout --quiet --detach
+  commit repo
+  git -C repo tag -a -m message annotated
+  git -C repo update-ref refs/vm/dev/feature HEAD
+  git -C repo tag tree "HEAD^{tree}"
+  git -C repo checkout --quiet main
+  run "$SCRIPT"
+  [ "$output" = "repo: tag tree (a tree), 1 tag ↑1, 1 other ref ↑1" ]
+}
+
+@test "reports the commits of a detached HEAD that are on no ref" {
+  pushed_repo repo
+  git -C repo checkout --quiet --detach
+  run "$SCRIPT"
+  [ "$output" = "repo: nothing to lose" ]
+  commit repo
+  commit repo
+  run "$SCRIPT"
+  [ "$output" = "repo: detached HEAD ↑2" ]
+  git -C repo branch saved
+  run "$SCRIPT"
+  [ "$output" = "repo: saved ↑2" ]
+}
+
+@test "checks linked worktrees, wherever they are" {
+  pushed_repo repo
+  mkdir outside
+  git -C repo worktree add --quiet --detach "$BATS_TEST_TMPDIR/outside/tree"
+  echo a >outside/tree/a
+  commit outside/tree
+  cd repo
+  run "$SCRIPT"
+  [ "${lines[0]}" = ".: nothing to lose" ]
+  [ "${lines[1]}" = "${BATS_TEST_TMPDIR}/outside/tree (worktree of .): 1 untracked, detached HEAD ↑1" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "checks a repository once when several of its worktrees are found" {
+  pushed_repo repo
+  git -C repo worktree add --quiet --detach ../tree
+  run "$SCRIPT"
+  [ "${lines[0]}" = "repo: nothing to lose" ]
+  [ "${lines[1]}" = "tree (worktree of repo): nothing to lose" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
+@test "checks bare repositories" {
+  git init --quiet --bare bare.git
+  pushed_repo repo
+  git -C repo push --quiet "$BATS_TEST_TMPDIR/bare.git" main
+  run "$SCRIPT"
+  [ "${lines[0]}" = "bare.git: main ↑1" ]
+  [ "${lines[1]}" = "repo: nothing to lose" ]
+}
+
+@test "checks submodules, and nested repositories on their own" {
+  pushed_repo sub
+  pushed_repo repo
+  git -C repo submodule --quiet add "$BATS_TEST_TMPDIR/sub" sub
+  git -C repo commit --quiet -m submodule
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  echo a >repo/sub/a
+  pushed_repo repo/nested
+  run "$SCRIPT" repo
+  [ "${lines[0]}" = "repo: nothing to lose" ]
+  [ "${lines[1]}" = "repo/nested: nothing to lose" ]
+  # The submodule's remote is on this machine.
+  [ "${lines[2]}" = "repo/sub: 1 untracked, main ↑1, 1 local-remote branch ↑1" ]
+  [ "${#lines[@]}" -eq 3 ]
+}
+
+@test "reports a submodule moved to another commit" {
+  pushed_repo sub
+  pushed_repo repo
+  git -C repo submodule --quiet add "$BATS_TEST_TMPDIR/sub" sub
+  git -C repo commit --quiet -m submodule
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  git -C repo/sub update-ref refs/remotes/origin/main HEAD
+  commit repo/sub
+  git -C repo/sub update-ref refs/remotes/origin/main HEAD
+  run "$SCRIPT" repo
+  [[ "$output" == *"repo: 1 uncommitted"* ]]
+}
+
+@test "lists only what would be lost with --quiet" {
+  pushed_repo clean
+  pushed_repo dirty
+  echo a >dirty/a
+  run "$SCRIPT" --quiet
+  [ "$status" -eq 1 ]
+  [ "$output" = "dirty: 1 untracked" ]
+  run "$SCRIPT" -q clean
+  [ "$status" -eq 0 ]
+  [ "$output" = "" ]
+}
+
+@test "lists tags and other refs one by one with --verbose" {
+  pushed_repo repo
+  git -C repo checkout --quiet --detach
+  commit repo one
+  git -C repo tag v1
+  git -C repo update-ref refs/vm/dev/main HEAD
+  commit repo two
+  git -C repo tag v2
+  git -C repo checkout --quiet main
+  run "$SCRIPT" --verbose
+  [ "${lines[0]}" = "repo: 2 tags ↑2, 1 other ref ↑1" ]
+  [ "${lines[1]}" = "  tag v1: 1 commit(s) on no remote" ]
+  [ "${lines[2]}" = "  tag v2: 2 commit(s) on no remote" ]
+  [ "${lines[3]}" = "  refs/vm/dev/main: 1 commit(s) on no remote" ]
+  [[ "${lines[4]}" =~ ^\ \ \ \ [0-9a-f]+\ one$ ]]
+  [ "${#lines[@]}" -eq 5 ]
+}
+
+@test "lists files, stashes and commits with --verbose" {
+  pushed_repo repo
+  echo a >repo/a
+  git -C repo stash push --quiet --include-untracked -m wip
+  commit repo "unpushed work"
+  echo 'b c' >"repo/b c"
+  run "$SCRIPT" -v
+  [ "${lines[0]}" = "repo: 1 untracked, main ↑1, 1 stashed" ]
+  [ "${lines[1]}" = "  changes:" ]
+  [ "${lines[2]}" = "    ?? b c" ]
+  [ "${lines[3]}" = "  main: 1 commit(s) on no remote" ]
+  [[ "${lines[4]}" =~ ^\ \ \ \ [0-9a-f]+\ unpushed\ work$ ]]
+  [ "${lines[5]}" = "  stashes:" ]
+  [ "${lines[6]}" = "    stash@{0}: On main: wip" ]
+  [ "${#lines[@]}" -eq 7 ]
+}
+
+@test "checks several directories, with spaces in their names" {
+  pushed_repo "one dir/repo"
+  pushed_repo two
+  run "$SCRIPT" "$BATS_TEST_TMPDIR/one dir" two
+  [ "${lines[0]}" = "one dir/repo: nothing to lose" ]
+  [ "${lines[1]}" = "two: nothing to lose" ]
+}
+
+@test "fails on a broken repository, and goes on with the others" {
+  mkdir broken
+  echo "gitdir: /nowhere" >broken/.git
+  pushed_repo repo
+  run "$SCRIPT"
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"broken/.git: not a valid Git repository"* ]]
+  [[ "$output" == *"repo: nothing to lose"* ]]
+}
+
+@test "fails on an unknown option" {
+  run "$SCRIPT" --nope
+  [ "$status" -eq 2 ]
+}
+
+@test "does not color the output when it is not a terminal" {
+  pushed_repo repo
+  run "$SCRIPT"
+  [[ "$output" != *$'\033'* ]]
+}

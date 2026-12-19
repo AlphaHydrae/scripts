@@ -2,19 +2,20 @@
 
 * `git-ignore-list` - Lists `.gitignore` patterns and where they are used, to
   help identify configuration files you might need to back up.
-* `git-status-report` - Goes through local Git repositories and counts:
-
-  * Untracked files.
-  * Unstaged or uncommitted changes.
-  * Stashes.
-  * Branches that have no upstream.
-  * Commits that have not been pushed.
-
-  Basically any change you might permanently lose if the machine dies and you
-  have no backup.
+* `git-status-report` - Lists what would be lost from the Git repositories
+  under a directory if the machine died with no backup: uncommitted changes,
+  untracked files, stashes, and commits that are on no remote outside the
+  machine. Run `git-status-report --help` for details.
 
   > **WARNING:** this script does not check ignored files. Use `git-ignore-list`
   > to identify files ignored by Git that you might want to back up.
+
+## Tests
+
+The tests use [Bats](https://github.com/bats-core/bats-core) (see
+`.tool-versions`):
+
+    bats tests
 
 ## License
 

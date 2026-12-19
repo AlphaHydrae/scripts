@@ -1,161 +1,415 @@
 #!/usr/bin/env bash
+# Lists what would be lost from the Git repositories under one or more
+# directories if this machine were lost: everything that is on no remote
+# outside it. Runs with Bash 3.2 (macOS) and later.
 
-RED=31
-GREEN=32
+set -o pipefail
 
-COLOR_ENABLED=1
-PRINT_STATUS=
+readonly RED=31
+readonly GREEN=32
+readonly AT_RISK=1
+readonly ERROR=2
+# Commits listed per ref with --verbose.
+readonly MAX_COMMITS=10
 
-function help() {
-  echo "This script finds and lists all Git repositories with uncommitted changes."
-  echo
-  echo "Usage:"
-  echo "  list-git-repos-with-changes [OPTION]... [DIR]"
-  echo
-  echo "Options:"
-  echo "  --no-color     disable colors"
-  echo "  -s, --status   show the output of \`git status\` for repositories with uncommitted changes"
-  echo "  -h, --help     show this help, then exit"
-  exit 0
+usage() {
+  cat <<EOF
+Usage: $(basename "$0") [OPTION]... [DIR]...
+
+Lists what would be lost from the Git repositories under each DIR (the current
+directory by default), bare repositories, submodules and linked worktrees
+included, if this machine were lost:
+
+- uncommitted changes and untracked files;
+- changes to files marked assume-unchanged or skip-worktree, which
+  \`git status\` does not show;
+- stashes;
+- commits that are on no remote-tracking branch of a remote outside this
+  machine: those of branches, tags, other refs, and a detached HEAD.
+
+A remote whose URL is a local path (or file://) is on this machine: its
+remote-tracking branches do not count. Remote-tracking branches are as of the
+last fetch: run \`git fetch --all --prune\` first for an exact result.
+
+Files that Git ignores, hooks and the repositories' configuration are not
+checked.
+
+Options:
+  -q, --quiet     list only the repositories with something to lose
+  -v, --verbose   list the files, stashes and commits that would be lost
+      --no-color  do not use colors (the default when the output is not a
+                  terminal, or when NO_COLOR is set)
+  -h, --help      show this help, then exit
+
+Exit status: 0 if nothing would be lost, 1 if something would, 2 on errors.
+EOF
 }
 
-function color() {
-  if [ -z "$COLOR_ENABLED" ]; then
-    shift
-    echo -n "$@"
-  else
-    COLOR="$1"
-    shift
-    echo -en "\033[${COLOR}m$@\033[0m"
-  fi
-}
+quiet=""
+verbose=""
+use_color=""
+if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
+  use_color=1
+fi
 
-while [[ $# -gt 0 ]]; do
-  ARG="$1"
-
-  case $ARG in
-    -h|--help)
-      help
-      exit
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -h | --help)
+      usage
+      exit 0
       ;;
-    --no-color)
-      COLOR_ENABLED=
-      ;;
-    -s|--status)
-      PRINT_STATUS=1
-      ;;
+    -q | --quiet) quiet=1 ;;
+    -v | --verbose) verbose=1 ;;
+    --no-color) use_color="" ;;
     --)
       shift
       break
       ;;
-    *)
-      break
+    -?*)
+      echo "$(basename "$0"): unknown option: $1" >&2
+      echo "Try '$(basename "$0") --help'." >&2
+      exit "$ERROR"
       ;;
+    *) break ;;
   esac
-
   shift
 done
+[ $# -gt 0 ] || set -- .
 
-DIR="$1"
-if [ -z "$DIR" ]; then
-  DIR="$(pwd)"
-fi
+# Variables that would make every command use the same repository, e.g. when
+# run from a Git hook.
+unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_COMMON_DIR GIT_OBJECT_DIRECTORY \
+  GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_NAMESPACE GIT_CEILING_DIRECTORIES
 
-function check_repo() {
+exit_status=0
+here="$(pwd -P)"
 
-  GIT_DIR="$1"
-  REPO=$(dirname "$GIT_DIR")
-
-  if [ "${REPO:0:${#PWD}}" == "$PWD" ] && [ "$REPO" != "$PWD" ]; then
-    START=$( expr ${#PWD} + 1 )
-    REPO="${REPO:$START}"
+paint() {
+  if [ -n "$use_color" ]; then
+    printf '\033[%sm%s\033[0m' "$1" "$2"
+  else
+    printf '%s' "$2"
   fi
+}
 
-  echo -n "${REPO}"
+error() {
+  echo "$(basename "$0"): $*" >&2
+  exit_status="$ERROR"
+}
 
-  CHANGES=""
+# Prints <path>, relative to the current directory if it is under it.
+display() {
+  case "$1" in
+    "$here") printf '.' ;;
+    "$here"/*) printf '%s' "${1#"$here"/}" ;;
+    *) printf '%s' "$1" ;;
+  esac
+}
 
-  cd "$REPO"
+# Prints the physical absolute path of directory <dir>.
+absolute() {
+  (cd -- "$1" 2>/dev/null && pwd -P)
+}
 
-  UNSTAGED=$( git diff-files --ignore-submodules | wc -l | tr -d '[:space:]' )
-  if [ "$UNSTAGED" -gt 0 ]; then
-    CHANGES="$CHANGES $( color $RED "$UNSTAGED unstaged" )"
+# Whether a remote URL is on this machine. Git takes a URL without "://" for a
+# local path unless a colon comes before any slash ([user@]host:path).
+is_local_url() {
+  case "$1" in
+    file://*) return 0 ;;
+    *://*) return 1 ;;
+    *:*)
+      case "${1%%:*}" in
+        */*) return 0 ;;
+        *) return 1 ;;
+      esac
+      ;;
+    *) return 0 ;;
+  esac
+}
+
+# Prints a report: "<name>: <items>", then its details with --verbose. Arguments:
+# <name> <items> <details>, where the items are separated by newlines.
+report() {
+  local name="$1" items="$2" details="$3" line="" item
+  if [ -z "$items" ]; then
+    [ -n "$quiet" ] || printf '%s: %s\n' "$name" "$(paint "$GREEN" "nothing to lose")"
+    return 0
   fi
+  [ "$exit_status" -ne 0 ] || exit_status="$AT_RISK"
+  while IFS= read -r item; do
+    [ -n "$item" ] || continue
+    line="${line:+${line}, }$(paint "$RED" "$item")"
+  done <<<"$items"
+  printf '%s: %s\n' "$name" "$line"
+  [ -z "$verbose" ] || printf '%s' "$details"
+}
 
-  UNCOMMITTED=0
-  if `git rev-parse --verify HEAD &>/dev/null`; then
-    UNCOMMITTED=$( git diff-index --cached HEAD --ignore-submodules -- | wc -l | tr -d '[:space:]' )
+# Prints the details of <ref>: <name> and its <count> commits on no remote,
+# up to MAX_COMMITS. Arguments: <git dir> <name> <count> <ref>. Uses safe.
+list_commits() {
+  local dir="$1" name="$2" count="$3" ref="$4"
+  echo "  ${name}: ${count} commit(s) on no remote"
+  git --git-dir="$dir" log --no-show-signature --format='    %h %s' \
+    -n "$MAX_COMMITS" "$ref" --not "${safe[@]}" || return 1
+  [ "$count" -le "$MAX_COMMITS" ] || echo "    and $((count - MAX_COMMITS)) more"
+}
+
+# Appends an item for refs of a kind, with the number of commits they hold on
+# no remote. Arguments: <git dir> <singular> <plural> <ref>... Uses safe.
+group() {
+  local dir="$1" singular="$2" plural="$3" count
+  shift 3
+  [ $# -gt 0 ] || return 0
+  count="$(git --git-dir="$dir" rev-list --count "$@" --not "${safe[@]}")" || return 1
+  if [ $# -eq 1 ]; then
+    items+="1 ${singular} ↑${count}"$'\n'
+  else
+    items+="$# ${plural} ↑${count}"$'\n'
   fi
+}
 
-  if [ "$UNCOMMITTED" -gt 0 ]; then
-    CHANGES="$CHANGES $(color $RED "$UNCOMMITTED uncommitted" )"
-  fi
+# Repository-wide state: refs and stashes. Appends to items and details.
+# Arguments: <git dir>.
+check_refs() {
+  local dir="$1" remotes remote url refs ref symref type peeled prefix
+  local count name commits stashes
+  local -a safe=() safe_prefixes=()
 
-  UNTRACKED=$( git ls-files --others --exclude-standard | wc -l | tr -d '[:space:]' )
-  if [ "$UNTRACKED" -gt 0 ]; then
-    CHANGES="$CHANGES $(color $RED "$UNTRACKED untracked" )"
-  fi
+  remotes="$(git --git-dir="$dir" remote)" || return 1
+  for remote in $remotes; do
+    url="$(git --git-dir="$dir" remote get-url "$remote")" || return 1
+    is_local_url "$url" && continue
+    safe+=("--glob=refs/remotes/${remote}/*")
+    safe_prefixes+=("refs/remotes/${remote}/")
+  done
 
-  STASHED=$( git stash list | wc -l | tr -d '[:space:]' )
-  if [ "$STASHED" -gt 0 ]; then
-    CHANGES="$CHANGES $(color $RED "$STASHED stashed" )"
-  fi
+  refs="$(git --git-dir="$dir" for-each-ref \
+    --format='%(refname):%(symref):%(objecttype):%(*objecttype)')" || return 1
 
-  OLD_IFS="$IFS"
-  IFS=$'\n'
-  for DATA in $( git for-each-ref --format="%(refname:short) %(upstream:short)" refs/heads ); do
+  # Quick check, for repositories with many refs. Refs to trees or blobs are
+  # not counted here, and are checked below in any case.
+  commits="$(git --git-dir="$dir" rev-list -n 1 --exclude=refs/stash --glob='refs/*' \
+    --not "${safe[@]}")" || return 1
 
-    OLD_IFS_2="$IFS"
-    IFS="$OLD_IFS"
-    read LOCAL REMOTE <<< "$DATA"
+  # Branches are listed one by one, other refs by kind: tags, branches of
+  # remotes on this machine, and the rest.
+  local kind
+  local -a tags=() locals=() others=()
+  local tag_details="" local_details="" other_details=""
 
-    if [ -z "$REMOTE" ] || ! git rev-parse --verify "$REMOTE" &>/dev/null; then
-      NOT_MERGED=1
-      for BRANCH in $( git for-each-ref --format="%(refname:short)" ); do
-        if [ "$BRANCH" != "$LOCAL" ]; then
-          LAST_COMMIT=$( git rev-parse --verify "$LOCAL" )
-          MERGE_BASE=$( git merge-base "$LOCAL" "$BRANCH" )
-          if [ "$LAST_COMMIT" == "$MERGE_BASE" ]; then
-            NOT_MERGED=
-            break
-          fi
-        fi
-      done
+  # Colons are not allowed in ref names.
+  while IFS=: read -r ref symref type peeled; do
+    [ -n "$ref" ] && [ -z "$symref" ] && [ "$ref" != refs/stash ] || continue
+    for prefix in "${safe_prefixes[@]}"; do
+      case "$ref" in "$prefix"*) continue 2 ;; esac
+    done
 
-      if [ -n "$NOT_MERGED" ]; then
-        CHANGES="$CHANGES $(color $RED "$LOCAL has no upstream" )"
-      fi
-    else
-      AHEAD=$(git rev-list --left-only ${LOCAL}...${REMOTE} | wc -l | tr -d '[:space:]')
-      if [ "$AHEAD" -gt 0 ]; then
-        CHANGES="$CHANGES $(color $RED "$LOCAL ↑${AHEAD}" )"
-      fi
+    case "$ref" in
+      refs/heads/*) kind=branch name="${ref#refs/heads/}" ;;
+      refs/tags/*) kind=tag name="tag ${ref#refs/tags/}" ;;
+      refs/remotes/*) kind=local name="${ref#refs/remotes/} (local remote)" ;;
+      *) kind=other name="$ref" ;;
+    esac
+
+    type="${peeled:-$type}"
+    if [ "$type" != commit ]; then
+      items+="${name} (a ${type})"$'\n'
+      details+="  ${name}: points to a ${type}"$'\n'
+      continue
     fi
 
-    IFS="$OLD_IFS_2"
-  done
-  IFS="$OLD_IFS"
+    [ -n "$commits" ] || continue
+    count="$(git --git-dir="$dir" rev-list --count "$ref" --not "${safe[@]}")" || return 1
+    [ "$count" -gt 0 ] || continue
+    case "$kind" in
+      branch)
+        items+="${name} ↑${count}"$'\n'
+        details+="$(list_commits "$dir" "$name" "$count" "$ref")"$'\n' || return 1
+        ;;
+      tag)
+        tags+=("$ref")
+        tag_details+="  ${name}: ${count} commit(s) on no remote"$'\n'
+        ;;
+      local)
+        locals+=("$ref")
+        local_details+="  ${name}: ${count} commit(s) on no remote"$'\n'
+        ;;
+      other)
+        others+=("$ref")
+        other_details+="$(list_commits "$dir" "$name" "$count" "$ref")"$'\n' || return 1
+        ;;
+    esac
+  done <<<"$refs"
 
-  if [ -z "$CHANGES" ]; then
-    echo $( color $GREEN " nothing to report" )
-  else
-    echo "$CHANGES"
+  group "$dir" tag tags "${tags[@]}" || return 1
+  group "$dir" "local-remote branch" "local-remote branches" "${locals[@]}" || return 1
+  group "$dir" "other ref" "other refs" "${others[@]}" || return 1
+  details+="${tag_details}${local_details}${other_details}"
+
+  if git --git-dir="$dir" rev-parse --quiet --verify refs/stash >/dev/null; then
+    stashes="$(git --git-dir="$dir" log --no-show-signature -g --format='%gd: %gs' \
+      refs/stash)" || return 1
+    count="$(printf '%s\n' "$stashes" | grep -c .)"
+    items+="${count} stashed"$'\n'
+    details+="  stashes:"$'\n'"$(printf '%s\n' "$stashes" | sed 's/^/    /')"$'\n'
   fi
+}
 
-  if [ -n "$PRINT_STATUS" ]; then
-    echo
-    if [ -n "$CHANGES" ]; then
-      git status
-      echo
+# State of a worktree: changes, and commits of a detached HEAD on no ref.
+# Appends to items and details. Arguments: <worktree>.
+check_worktree() {
+  local worktree="$1" entry xy path skip="" changed=0 untracked=0 hidden=0
+  local changes="" count tag
+
+  # The options override the configuration that would hide something.
+  git -C "$worktree" --no-optional-locks status --porcelain -z \
+    --untracked-files=all --ignore-submodules=dirty >"$scratch" || return 1
+  while IFS= read -r -d '' entry; do
+    if [ -n "$skip" ]; then
+      skip=""
+      continue
+    fi
+    xy="${entry:0:2}"
+    path="${entry:3}"
+    case "$xy" in
+      R* | C* | ?R | ?C) skip=1 ;; # The next entry is the original path.
+    esac
+    if [ "$xy" = '??' ]; then
+      # Repositories nested in this one are checked on their own.
+      case "$path" in */) [ ! -e "${worktree}/${path}.git" ] || continue ;; esac
+      untracked=$((untracked + 1))
+    else
+      changed=$((changed + 1))
+    fi
+    changes+="    ${xy} ${path}"$'\n'
+  done <"$scratch"
+
+  # Files whose changes Git hides, but which exist (skip-worktree files of a
+  # sparse checkout do not).
+  git -C "$worktree" ls-files -v -z >"$scratch" || return 1
+  while IFS= read -r -d '' entry; do
+    tag="${entry:0:1}"
+    path="${entry:2}"
+    case "$tag" in [a-z] | S) ;; *) continue ;; esac
+    [ -f "${worktree}/${path}" ] || continue
+    [ "$(git -C "$worktree" hash-object -- "$path")" != \
+      "$(git -C "$worktree" rev-parse ":${path}")" ] || continue
+    hidden=$((hidden + 1))
+    changes+="    hidden ${path}"$'\n'
+  done <"$scratch"
+
+  [ "$changed" -eq 0 ] || items+="${changed} uncommitted"$'\n'
+  [ "$untracked" -eq 0 ] || items+="${untracked} untracked"$'\n'
+  [ "$hidden" -eq 0 ] || items+="${hidden} hidden by assume-unchanged or skip-worktree"$'\n'
+  [ -z "$changes" ] || details+="  changes:"$'\n'"${changes}"
+
+  if ! git -C "$worktree" symbolic-ref --quiet HEAD >/dev/null &&
+    git -C "$worktree" rev-parse --quiet --verify HEAD >/dev/null; then
+    count="$(git -C "$worktree" rev-list --count HEAD --not --exclude=refs/stash \
+      --glob='refs/*')" || return 1
+    if [ "$count" -gt 0 ]; then
+      items+="detached HEAD ↑${count}"$'\n'
+      details+="  detached HEAD: ${count} commit(s) on no ref"$'\n'
+      details+="$(git -C "$worktree" log --no-show-signature --format='    %h %s' \
+        -n "$MAX_COMMITS" HEAD --not --exclude=refs/stash --glob='refs/*')"$'\n' ||
+        return 1
     fi
   fi
 }
 
-export -f color
-export -f check_repo
-export RED="$RED"
-export GREEN="$GREEN"
-export COLOR_ENABLED="$COLOR_ENABLED"
-export PRINT_STATUS="$PRINT_STATUS"
+# Checks the repository whose common Git directory is <dir>, and all its
+# worktrees.
+check_repo() {
+  local dir="$1" items="" details="" main="" name worktrees line worktree
+  local -a linked=()
 
-find "$DIR" -name .git -type d -exec bash -c 'check_repo "$0"' {} \;
+  if [ "$(git --git-dir="$dir" rev-parse --is-bare-repository)" != true ]; then
+    worktrees="$(git --git-dir="$dir" worktree list --porcelain)" || {
+      error "cannot list the worktrees of ${dir}"
+      return
+    }
+    # Git lists the directory of a submodule's repository as its worktree.
+    if git --git-dir="$dir" config core.worktree >/dev/null; then
+      main="$(git --git-dir="$dir" rev-parse --show-toplevel)" || {
+        error "cannot find the worktree of ${dir}"
+        return
+      }
+    fi
+    while IFS= read -r line; do
+      case "$line" in
+        "worktree "*)
+          worktree="${line#worktree }"
+          if [ -z "$main" ]; then
+            main="$worktree"
+          elif [ "$worktree" = "$dir" ]; then
+            continue
+          elif [ -d "$worktree" ]; then
+            linked+=("$worktree")
+          fi
+          ;;
+      esac
+    done <<<"$worktrees"
+  fi
+
+  if [ -n "$main" ] && [ -d "$main" ]; then
+    name="$(display "$main")"
+    check_worktree "$main" || {
+      error "cannot check ${main}"
+      return
+    }
+  else
+    name="$(display "$dir")"
+  fi
+  check_refs "$dir" || {
+    error "cannot check the refs of ${dir}"
+    return
+  }
+  report "$name" "$items" "$details"
+
+  for worktree in "${linked[@]}"; do
+    items=""
+    details=""
+    check_worktree "$worktree" || {
+      error "cannot check ${worktree}"
+      continue
+    }
+    report "$(display "$worktree") (worktree of ${name})" "$items" "$details"
+  done
+}
+
+found="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
+scratch="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
+trap 'rm -f -- "$found" "$scratch"' EXIT
+
+# .git directories and files (worktrees and submodules), and HEAD files, which
+# bare repositories have. The inside of .git directories is skipped.
+find "$@" \( -name .git -prune -print0 \) -o \( -name HEAD -type f -print0 \) >"$scratch" ||
+  error "some directories could not be searched"
+sort -z <"$scratch" >"$found" || exit "$ERROR"
+
+checked=$'\n'
+while IFS= read -r -d '' path; do
+  case "$path" in
+    */HEAD | HEAD)
+      dir="$(dirname -- "$path")"
+      [ -d "${dir}/objects" ] && [ -d "${dir}/refs" ] || continue
+      [ "$(git --git-dir="$dir" rev-parse --is-bare-repository 2>/dev/null)" = true ] ||
+        continue
+      common="$(absolute "$dir")"
+      ;;
+    *)
+      dir="$(dirname -- "$path")"
+      common="$(cd -- "$dir" && common="$(git rev-parse --git-common-dir)" &&
+        absolute "$common")"
+      ;;
+  esac
+  if [ -z "$common" ]; then
+    error "${path}: not a valid Git repository"
+    continue
+  fi
+  case "$checked" in *$'\n'"${common}"$'\n'*) continue ;; esac
+  checked+="${common}"$'\n'
+  check_repo "$common"
+done <"$found"
+
+exit "$exit_status"
