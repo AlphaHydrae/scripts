@@ -221,6 +221,19 @@ tree: 1 ignored
     \$x *" ]
 }
 
+@test "lists ignored directories that cannot be read, and fails" {
+  [ "$(id -u)" -ne 0 ] || skip "root can read any directory"
+  repo repo locked/ tmp/
+  files repo/locked/key repo/tmp/a
+  chmod 000 repo/locked
+  run "$SCRIPT" --depth 0
+  chmod 755 repo/locked
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"cannot read ${BATS_TEST_TMPDIR}/repo/locked/"* ]]
+  [[ "$output" == *"repo: 2 ignored"* ]]
+  [[ "$output" == *"       ?  locked/ (cannot be read)"* ]]
+}
+
 @test "fails on a broken repository, and goes on with the others" {
   mkdir broken
   echo "gitdir: /nowhere" >broken/.git

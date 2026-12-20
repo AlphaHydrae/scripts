@@ -192,6 +192,11 @@ is_skipped() {
   return 1
 }
 
+# Whether directory <dir> can be listed.
+readable() {
+  [ -r "$1" ] && [ -x "$1" ]
+}
+
 # Prints the size of <path>, e.g. 4K, 1.2M or 3.0G.
 size() {
   local kib
@@ -225,6 +230,11 @@ add_entry() {
   if is_skipped "$base"; then
     [ -z "$verbose" ] || add_line "" "$level" "${name} (skipped)"
     return 1
+  fi
+  if [ "${path%/}" != "$path" ] && ! readable "${worktree}/${path}"; then
+    error "cannot read ${worktree}/${path}"
+    add_line "?" "$level" "${name} (cannot be read)"
+    return
   fi
   if [ "${path%/}" != "$path" ] && [ -e "${worktree}/${path}.git" ]; then
     add_line "" "$level" "${name} (repository, listed on its own)"
@@ -280,9 +290,12 @@ check_worktree() {
   while IFS= read -r -d '' entry; do
     case "$entry" in "!! "*) ;; *) continue ;; esac
     entry="${entry#!! }"
-    # Empty directories hold nothing to lose.
+    # Empty directories hold nothing to lose. Those that cannot be read are
+    # listed.
     if [ "${entry%/}" != "$entry" ] &&
-      [ -z "$(cd -- "${worktree}/${entry}" && find . -mindepth 1 -print -quit)" ]; then
+      [ -z "$(cd -- "${worktree}/${entry}" 2>/dev/null &&
+        find . -mindepth 1 -print -quit 2>/dev/null)" ] &&
+      readable "${worktree}/${entry}"; then
       continue
     fi
     paths+=("$entry")
