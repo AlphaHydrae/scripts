@@ -31,6 +31,12 @@ A remote whose URL is a local path (or file://) is on this machine: its
 remote-tracking branches do not count. Remote-tracking branches are as of the
 last fetch: run \`git fetch --all --prune\` first for an exact result.
 
+Untracked symbolic links to what is inside a synced directory are not lost:
+they are only counted, and listed with --verbose, to be recreated. The synced
+directories are ~/Library/CloudStorage (e.g. Dropbox, Google Drive and
+OneDrive), ~/Library/Mobile Documents (iCloud Drive), those of the SYNCED_DIRS
+environment variable (separated by colons), and those of --synced.
+
 Tags are only checked for their commits: a tag that was never pushed, but whose
 commits are on a remote, is not listed. Files that Git ignores, hooks and the
 repositories' configuration are not checked.
@@ -38,6 +44,8 @@ repositories' configuration are not checked.
 Options:
   -q, --quiet     list only the repositories with something to lose
   -v, --verbose   list the files, stashes and commits that would be lost
+      --synced DIR
+                  also count DIR as synced (can be repeated)
       --no-color  do not use colors (the default when the output is not a
                   terminal, or when NO_COLOR is set)
   -h, --help      show this help, then exit
@@ -46,6 +54,13 @@ Exit status: 0 if nothing would be lost, 1 if something would, 2 on errors.
 EOF
 }
 
+# Directories whose content is synced elsewhere, e.g. by Dropbox or iCloud
+# Drive, and so would not be lost with this machine.
+synced_dirs=("${HOME}/Library/CloudStorage" "${HOME}/Library/Mobile Documents")
+if [ -n "${SYNCED_DIRS:-}" ]; then
+  IFS=: read -r -a extra_synced <<<"$SYNCED_DIRS"
+  synced_dirs+=("${extra_synced[@]}")
+fi
 quiet=""
 verbose=""
 use_color=""
@@ -62,6 +77,15 @@ while [ $# -gt 0 ]; do
     -q | --quiet) quiet=1 ;;
     -v | --verbose) verbose=1 ;;
     --no-color) use_color="" ;;
+    --synced)
+      if [ $# -lt 2 ]; then
+        echo "$(basename "$0"): $1 needs a directory" >&2
+        exit "$ERROR"
+      fi
+      synced_dirs+=("$2")
+      shift
+      ;;
+    --synced=*) synced_dirs+=("${1#--synced=}") ;;
     --)
       shift
       break
@@ -112,6 +136,52 @@ absolute() {
   (cd -- "$1" 2>/dev/null && pwd -P)
 }
 
+# Keeps the physical paths of the synced directories that exist.
+resolve_synced() {
+  local dir path
+  local -a resolved=()
+  for dir in "${synced_dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    path="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" && resolved+=("$path")
+  done
+  synced_dirs=("${resolved[@]}")
+}
+
+# Prints the physical path of what symbolic link <path> points to, following
+# chains of links. Fails if it points to nothing.
+link_target() {
+  local path="$1" target links=0
+  while [ -L "$path" ]; do
+    links=$((links + 1))
+    [ "$links" -le 40 ] || return 1
+    target="$(readlink -- "$path")" || return 1
+    case "$target" in
+      /*) path="$target" ;;
+      *) path="$(dirname -- "$path")/${target}" ;;
+    esac
+  done
+  [ -e "$path" ] || return 1
+  if [ -d "$path" ]; then
+    (cd -P -- "$path" && pwd -P)
+  else
+    target="$(cd -P -- "$(dirname -- "$path")" && pwd -P)" || return 1
+    printf '%s/%s' "$target" "$(basename -- "$path")"
+  fi
+}
+
+# Whether <path> is a symbolic link to something inside a synced directory.
+is_synced() {
+  local target dir
+  [ -L "$1" ] && [ "${#synced_dirs[@]}" -gt 0 ] || return 1
+  target="$(link_target "$1")" || return 1
+  for dir in "${synced_dirs[@]}"; do
+    case "$target" in "$dir" | "$dir"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+resolve_synced
+
 # Whether a remote URL is on this machine. Git takes a URL without "://" for a
 # local path unless a colon comes before any slash ([user@]host:path).
 is_local_url() {
@@ -129,11 +199,15 @@ is_local_url() {
 }
 
 # Prints a report: "<name>: <items>", then its details with --verbose. Arguments:
-# <name> <items> <details>, where the items are separated by newlines.
+# <name> <items> <details>, where the items are separated by newlines. Uses
+# synced and synced_details.
 report() {
-  local name="$1" items="$2" details="$3" line="" item
+  local name="$1" items="$2" details="$3" line="" item note=""
+  [ "$synced" -eq 0 ] || note=" (${synced} synced)"
   if [ -z "$items" ]; then
-    [ -n "$quiet" ] || printf '%s: %s\n' "$name" "$(paint "$GREEN" "nothing to lose")"
+    [ -z "$quiet" ] || return 0
+    printf '%s: %s%s\n' "$name" "$(paint "$GREEN" "nothing to lose")" "$note"
+    [ -z "$verbose" ] || printf '%s' "$synced_details"
     return 0
   fi
   [ "$exit_status" -ne 0 ] || exit_status="$AT_RISK"
@@ -141,8 +215,8 @@ report() {
     [ -n "$item" ] || continue
     line="${line:+${line}, }$(paint "$RED" "$item")"
   done <<<"$items"
-  printf '%s: %s\n' "$name" "$line"
-  [ -z "$verbose" ] || printf '%s' "$details"
+  printf '%s: %s%s\n' "$name" "$line" "$note"
+  [ -z "$verbose" ] || printf '%s%s' "$details" "$synced_details"
 }
 
 # Prints the details of <ref>: <name> and its <count> commits on no remote,
@@ -257,10 +331,11 @@ check_refs() {
 }
 
 # State of a worktree: changes, and commits of a detached HEAD on no ref.
-# Appends to items and details. Arguments: <worktree>.
+# Appends to items and details, and counts synced links in synced and
+# synced_details. Arguments: <worktree>.
 check_worktree() {
   local worktree="$1" entry xy path skip="" changed=0 untracked=0 hidden=0
-  local changes="" count tag
+  local changes="" links="" count tag
 
   # The options override the configuration that would hide something.
   git -C "$worktree" --no-optional-locks status --porcelain -z \
@@ -278,6 +353,11 @@ check_worktree() {
     if [ "$xy" = '??' ]; then
       # Repositories nested in this one are checked on their own.
       case "$path" in */) [ ! -e "${worktree}/${path}.git" ] || continue ;; esac
+      if is_synced "${worktree}/${path}"; then
+        synced=$((synced + 1))
+        links+="    ${path} -> $(readlink -- "${worktree}/${path}")"$'\n'
+        continue
+      fi
       untracked=$((untracked + 1))
     else
       changed=$((changed + 1))
@@ -303,6 +383,7 @@ check_worktree() {
   [ "$untracked" -eq 0 ] || items+="${untracked} untracked"$'\n'
   [ "$hidden" -eq 0 ] || items+="${hidden} hidden by assume-unchanged or skip-worktree"$'\n'
   [ -z "$changes" ] || details+="  changes:"$'\n'"${changes}"
+  [ -z "$links" ] || synced_details+="  synced links:"$'\n'"${links}"
 
   if ! git -C "$worktree" symbolic-ref --quiet HEAD >/dev/null &&
     git -C "$worktree" rev-parse --quiet --verify HEAD >/dev/null; then
@@ -323,7 +404,7 @@ check_worktree() {
 # [<refs only>].
 check_repo() {
   local dir="$1" refs_only="${2:-}" items="" details="" main="" name worktrees
-  local line worktree bare
+  local line worktree bare synced=0 synced_details=""
   local -a linked=()
 
   if [ -n "$refs_only" ]; then
@@ -385,6 +466,8 @@ check_repo() {
   for worktree in "${linked[@]}"; do
     items=""
     details=""
+    synced=0
+    synced_details=""
     check_worktree "$worktree" || {
       error "cannot check ${worktree}"
       continue

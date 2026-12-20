@@ -4,6 +4,7 @@ setup() {
   SCRIPT="${BATS_TEST_DIRNAME}/../git-unpushed"
   cd "$BATS_TEST_TMPDIR"
   export GIT_CONFIG_GLOBAL=/dev/null GIT_CONFIG_NOSYSTEM=1
+  unset SYNCED_DIRS
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
   # Submodules from a local path.
@@ -71,6 +72,44 @@ commit() {
   echo changed >repo/b
   run "$SCRIPT"
   [ "$output" = "repo: 2 hidden by assume-unchanged or skip-worktree" ]
+}
+
+@test "only counts untracked links to synced directories" {
+  pushed_repo repo
+  mkdir -p synced/notes elsewhere
+  echo key >synced/key
+  # The synced directory is reached through another link.
+  ln -s synced cloud
+  ln -s ../cloud/notes repo/notes
+  ln -s "${BATS_TEST_TMPDIR}/synced/key" repo/key
+  ln -s ../synced/missing repo/broken
+  ln -s ../elsewhere repo/other
+  run "$SCRIPT" --synced cloud repo
+  [ "$status" -eq 1 ]
+  [ "$output" = "repo: 2 untracked (2 synced)" ]
+  SYNCED_DIRS="/nowhere:${BATS_TEST_TMPDIR}/cloud" run "$SCRIPT" --verbose repo
+  [ "${lines[0]}" = "repo: 2 untracked (2 synced)" ]
+  [ "${lines[1]}" = "  changes:" ]
+  [ "${lines[4]}" = "  synced links:" ]
+  [ "${lines[5]}" = "    key -> ${BATS_TEST_TMPDIR}/synced/key" ]
+  [ "${lines[6]}" = "    notes -> ../cloud/notes" ]
+  [ "${#lines[@]}" -eq 7 ]
+  rm repo/broken repo/other
+  run "$SCRIPT" --synced=synced repo
+  [ "$status" -eq 0 ]
+  [ "$output" = "repo: nothing to lose (2 synced)" ]
+  run "$SCRIPT" --quiet --synced=synced repo
+  [ "$output" = "" ]
+}
+
+@test "counts the usual sync locations of macOS as synced" {
+  export HOME="${BATS_TEST_TMPDIR}/home"
+  mkdir -p "${HOME}/Library/CloudStorage/Dropbox" "${HOME}/Library/Mobile Documents/x"
+  pushed_repo repo
+  ln -s "${HOME}/Library/CloudStorage/Dropbox" repo/dropbox
+  ln -s "${HOME}/Library/Mobile Documents/x" repo/icloud
+  run "$SCRIPT" repo
+  [ "$output" = "repo: nothing to lose (2 synced)" ]
 }
 
 @test "counts stashes" {
