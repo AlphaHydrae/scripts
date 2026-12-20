@@ -17,8 +17,8 @@ usage() {
 Usage: $(basename "$0") [OPTION]... [DIR]...
 
 Lists what would be lost from the Git repositories under each DIR (the current
-directory by default), bare repositories, submodules and linked worktrees
-included, if this machine were lost:
+directory by default), bare repositories, submodules (checked out or not) and
+linked worktrees included, if this machine were lost:
 
 - uncommitted changes and untracked files;
 - changes to files marked assume-unchanged or skip-worktree, which
@@ -319,10 +319,21 @@ check_worktree() {
 }
 
 # Checks the repository whose common Git directory is <dir>, and all its
-# worktrees.
+# worktrees. Checks only its refs if <refs only> is given. Arguments: <dir>
+# [<refs only>].
 check_repo() {
-  local dir="$1" items="" details="" main="" name worktrees line worktree bare
+  local dir="$1" refs_only="${2:-}" items="" details="" main="" name worktrees
+  local line worktree bare
   local -a linked=()
+
+  if [ -n "$refs_only" ]; then
+    check_refs "$dir" || {
+      error "cannot check the refs of ${dir}"
+      return
+    }
+    report "$(display "$dir") (submodule not checked out)" "$items" "$details"
+    return
+  fi
 
   bare="$(git --git-dir="$dir" rev-parse --is-bare-repository)" || {
     error "cannot check ${dir}"
@@ -384,7 +395,8 @@ check_repo() {
 
 found="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
 scratch="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
-trap 'rm -f -- "$found" "$scratch"' EXIT
+modules="$(mktemp "${TMPDIR:-/tmp}/$(basename "$0").XXXXXX")" || exit "$ERROR"
+trap 'rm -f -- "$found" "$scratch" "$modules"' EXIT
 
 # .git directories and files (worktrees and submodules), and HEAD files, which
 # bare repositories have. The inside of .git directories is skipped.
@@ -415,6 +427,22 @@ while IFS= read -r -d '' path; do
   case "$checked" in *$'\n'"${common}"$'\n'*) continue ;; esac
   checked+="${common}"$'\n'
   check_repo "$common"
+  # The repositories of submodules, nested ones included. Those that are not
+  # checked out (e.g. after git submodule deinit) have no worktree to find.
+  if [ -d "${common}/modules" ]; then
+    find "${common}/modules" -name HEAD -type f -print0 >>"$modules" ||
+      error "cannot search ${common}/modules"
+  fi
+done <"$found"
+
+sort -z <"$modules" >"$found" || exit "$ERROR"
+while IFS= read -r -d '' path; do
+  dir="$(dirname -- "$path")"
+  [ -d "${dir}/objects" ] && [ -d "${dir}/refs" ] || continue
+  common="$(absolute "$dir")"
+  case "$checked" in *$'\n'"${common}"$'\n'*) continue ;; esac
+  checked+="${common}"$'\n'
+  check_repo "$common" refs-only
 done <"$found"
 
 exit "$exit_status"

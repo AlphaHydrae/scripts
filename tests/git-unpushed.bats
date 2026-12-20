@@ -234,6 +234,23 @@ commit() {
   [ "${#lines[@]}" -eq 3 ]
 }
 
+@test "checks submodules that are not checked out" {
+  pushed_repo sub
+  pushed_repo repo
+  git -C repo submodule --quiet add "$BATS_TEST_TMPDIR/sub" sub
+  git -C repo commit --quiet -m submodule
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  git -C repo/sub remote set-url origin git@example.com:sub.git
+  git -C repo/sub update-ref refs/remotes/origin/main HEAD
+  commit repo/sub
+  git -C repo submodule --quiet deinit --force sub
+  run "$SCRIPT" repo
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "repo: nothing to lose" ]
+  [ "${lines[1]}" = "repo/.git/modules/sub (submodule not checked out): main ↑1" ]
+  [ "${#lines[@]}" -eq 2 ]
+}
+
 @test "reports a submodule moved to another commit" {
   pushed_repo sub
   pushed_repo repo
