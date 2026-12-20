@@ -320,36 +320,40 @@ check_worktree() {
 # Checks the repository whose common Git directory is <dir>, and all its
 # worktrees.
 check_repo() {
-  local dir="$1" items="" details="" main="" name worktrees line worktree
+  local dir="$1" items="" details="" main="" name worktrees line worktree bare
   local -a linked=()
 
-  if [ "$(git --git-dir="$dir" rev-parse --is-bare-repository)" != true ]; then
-    worktrees="$(git --git-dir="$dir" worktree list --porcelain)" || {
-      error "cannot list the worktrees of ${dir}"
+  bare="$(git --git-dir="$dir" rev-parse --is-bare-repository)" || {
+    error "cannot check ${dir}"
+    return
+  }
+  worktrees="$(git --git-dir="$dir" worktree list --porcelain)" || {
+    error "cannot list the worktrees of ${dir}"
+    return
+  }
+  # Git lists the directory of a submodule's repository as its worktree.
+  if [ "$bare" != true ] && git --git-dir="$dir" config core.worktree >/dev/null; then
+    main="$(git --git-dir="$dir" rev-parse --show-toplevel)" || {
+      error "cannot find the worktree of ${dir}"
       return
     }
-    # Git lists the directory of a submodule's repository as its worktree.
-    if git --git-dir="$dir" config core.worktree >/dev/null; then
-      main="$(git --git-dir="$dir" rev-parse --show-toplevel)" || {
-        error "cannot find the worktree of ${dir}"
-        return
-      }
-    fi
-    while IFS= read -r line; do
-      case "$line" in
-        "worktree "*)
-          worktree="${line#worktree }"
-          if [ -z "$main" ]; then
-            main="$worktree"
-          elif [ "$worktree" = "$dir" ]; then
-            continue
-          elif [ -d "$worktree" ]; then
-            linked+=("$worktree")
-          fi
-          ;;
-      esac
-    done <<<"$worktrees"
   fi
+  # The first worktree listed is the main one, or the repository itself when it
+  # is bare (or a submodule's).
+  while IFS= read -r line; do
+    case "$line" in
+      "worktree "*)
+        worktree="${line#worktree }"
+        if [ -z "$main" ] && [ "$bare" != true ]; then
+          main="$worktree"
+        elif [ "$(absolute "$worktree")" = "$dir" ]; then
+          continue
+        elif [ -d "$worktree" ]; then
+          linked+=("$worktree")
+        fi
+        ;;
+    esac
+  done <<<"$worktrees"
 
   if [ -n "$main" ] && [ -d "$main" ]; then
     name="$(display "$main")"

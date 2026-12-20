@@ -203,6 +203,21 @@ commit() {
   [ "${lines[1]}" = "repo: nothing to lose" ]
 }
 
+@test "checks the worktrees of bare repositories, wherever the search starts" {
+  git init --quiet --bare bare.git
+  git -C bare.git worktree add --quiet --orphan -b main ../tree
+  commit tree
+  git -C bare.git remote add origin git@example.com:repo.git
+  git -C bare.git update-ref refs/remotes/origin/main main
+  echo a >tree/a
+  for dir in . bare.git tree; do
+    run "$SCRIPT" "$dir"
+    [ "${lines[0]}" = "bare.git: nothing to lose" ]
+    [ "${lines[1]}" = "tree (worktree of bare.git): 1 untracked" ]
+    [ "${#lines[@]}" -eq 2 ]
+  done
+}
+
 @test "checks submodules, and nested repositories on their own" {
   pushed_repo sub
   pushed_repo repo
