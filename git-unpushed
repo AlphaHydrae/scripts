@@ -31,8 +31,9 @@ A remote whose URL is a local path (or file://) is on this machine: its
 remote-tracking branches do not count. Remote-tracking branches are as of the
 last fetch: run \`git fetch --all --prune\` first for an exact result.
 
-Files that Git ignores, hooks and the repositories' configuration are not
-checked.
+Tags are only checked for their commits: a tag that was never pushed, but whose
+commits are on a remote, is not listed. Files that Git ignores, hooks and the
+repositories' configuration are not checked.
 
 Options:
   -q, --quiet     list only the repositories with something to lose
