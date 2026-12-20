@@ -44,14 +44,22 @@ $(printf '%s\n' "${DEFAULT_SKIP[*]}" | fold -s -w 76 | sed 's/ *$//; s/^/  /')
 $(display_path "$config_file") adds names, one per line (# starts a comment), or
 removes one of these with !<name>.
 
+Symbolic links to what is inside a synced directory are not lost: they are only
+counted, and listed with --verbose, to be recreated. The synced directories are
+~/Library/CloudStorage (e.g. Dropbox, Google Drive and OneDrive),
+~/Library/Mobile Documents (iCloud Drive), those of the SYNCED_DIRS environment
+variable (separated by colons), and those of --synced.
+
 Options:
   -d, --depth N    list N levels inside ignored directories (default: 1; 0 lists
                    none)
   -s, --skip NAME  also skip NAME (can be repeated)
       --no-skip    skip nothing
+      --synced DIR
+                   also count DIR as synced (can be repeated)
   -q, --quiet      list only the repositories with ignored files
-  -v, --verbose    list all entries, the skipped ones too, and the rule that
-                   ignores each file
+  -v, --verbose    list all entries, the skipped and synced ones too, and the
+                   rule that ignores each file
       --no-color   do not use colors (the default when the output is not a
                    terminal, or when NO_COLOR is set)
   -h, --help       show this help, then exit
@@ -79,6 +87,13 @@ quiet=""
 verbose=""
 use_color=""
 use_skip=1
+# Directories whose content is synced elsewhere, e.g. by Dropbox or iCloud
+# Drive, and so would not be lost with this machine.
+synced_dirs=("${HOME}/Library/CloudStorage" "${HOME}/Library/Mobile Documents")
+if [ -n "${SYNCED_DIRS:-}" ]; then
+  IFS=: read -r -a extra_synced <<<"$SYNCED_DIRS"
+  synced_dirs+=("${extra_synced[@]}")
+fi
 skip=("${DEFAULT_SKIP[@]}")
 extra_skip=()
 if [ -t 1 ] && [ -z "${NO_COLOR:-}" ]; then
@@ -104,6 +119,12 @@ while [ $# -gt 0 ]; do
       ;;
     --skip=*) extra_skip+=("${1#--skip=}") ;;
     --no-skip) use_skip="" ;;
+    --synced)
+      [ $# -gt 1 ] || fail_usage "$1 needs a directory"
+      synced_dirs+=("$2")
+      shift
+      ;;
+    --synced=*) synced_dirs+=("${1#--synced=}") ;;
     -q | --quiet) quiet=1 ;;
     -v | --verbose) verbose=1 ;;
     --no-color) use_color="" ;;
@@ -182,6 +203,52 @@ absolute() {
   (cd -- "$1" 2>/dev/null && pwd -P)
 }
 
+# Keeps the physical paths of the synced directories that exist.
+resolve_synced() {
+  local dir path
+  local -a resolved=()
+  for dir in "${synced_dirs[@]}"; do
+    [ -n "$dir" ] || continue
+    path="$(cd -P -- "$dir" 2>/dev/null && pwd -P)" && resolved+=("$path")
+  done
+  synced_dirs=("${resolved[@]}")
+}
+
+# Prints the physical path of what symbolic link <path> points to, following
+# chains of links. Fails if it points to nothing.
+link_target() {
+  local path="$1" target links=0
+  while [ -L "$path" ]; do
+    links=$((links + 1))
+    [ "$links" -le 40 ] || return 1
+    target="$(readlink -- "$path")" || return 1
+    case "$target" in
+      /*) path="$target" ;;
+      *) path="$(dirname -- "$path")/${target}" ;;
+    esac
+  done
+  [ -e "$path" ] || return 1
+  if [ -d "$path" ]; then
+    (cd -P -- "$path" && pwd -P)
+  else
+    target="$(cd -P -- "$(dirname -- "$path")" && pwd -P)" || return 1
+    printf '%s/%s' "$target" "$(basename -- "$path")"
+  fi
+}
+
+# Whether <path> is a symbolic link to something inside a synced directory.
+is_synced() {
+  local target dir
+  [ -L "$1" ] && [ "${#synced_dirs[@]}" -gt 0 ] || return 1
+  target="$(link_target "$1")" || return 1
+  for dir in "${synced_dirs[@]}"; do
+    case "$target" in "$dir" | "$dir"/*) return 0 ;; esac
+  done
+  return 1
+}
+
+resolve_synced
+
 # Whether <name> is on the skip list.
 is_skipped() {
   local pattern
@@ -220,7 +287,7 @@ add_line() {
 }
 
 # Appends an entry to body, and the inside of a directory. Returns 1 if it is
-# skipped. Arguments: <worktree> <path> <name> <level> <depth> [<rule>]. <path>
+# skipped, 2 if it is a link to a synced directory. Arguments: <worktree> <path> <name> <level> <depth> [<rule>]. <path>
 # is relative to <worktree>, and ends with / for a directory.
 add_entry() {
   local worktree="$1" path="$2" name="$3" level="$4" levels="$5" rule="${6:-}"
@@ -230,6 +297,11 @@ add_entry() {
   if is_skipped "$base"; then
     [ -z "$verbose" ] || add_line "" "$level" "${name} (skipped)"
     return 1
+  fi
+  if is_synced "${worktree}/${path}"; then
+    [ -z "$verbose" ] ||
+      add_line "" "$level" "${name} -> $(readlink -- "${worktree}/${path}") (synced)"
+    return 2
   fi
   if [ "${path%/}" != "$path" ] && ! readable "${worktree}/${path}"; then
     error "cannot read ${worktree}/${path}"
@@ -262,7 +334,7 @@ add_inside() {
       child+=/
     fi
     if [ -z "$verbose" ] && [ "$count" -ge "$MAX_ENTRIES" ]; then
-      is_skipped "$entry" || more=$((more + 1))
+      is_skipped "$entry" || is_synced "${worktree}/${child}" || more=$((more + 1))
       continue
     fi
     if add_entry "$worktree" "$child" "${child#"$path"}" "$level" "$levels"; then
@@ -276,7 +348,7 @@ add_inside() {
 check_worktree() {
   local worktree="$1" name entry status=0 summary source line pattern i
   local -a paths=() rules=()
-  local body="" shown=0 skipped=0
+  local body="" shown=0 skipped=0 synced=0
 
   name="$(display "$worktree")"
   # Paths that a rule ignores, wherever they are (git ls-files misses those in
@@ -317,11 +389,12 @@ check_worktree() {
 
   # Only these count: what is inside them depends on --depth.
   for ((i = 0; i < ${#paths[@]}; i++)); do
-    if add_entry "$worktree" "${paths[i]}" "${paths[i]}" 0 "$depth" "${rules[i]:-}"; then
-      shown=$((shown + 1))
-    else
-      skipped=$((skipped + 1))
-    fi
+    add_entry "$worktree" "${paths[i]}" "${paths[i]}" 0 "$depth" "${rules[i]:-}"
+    case "$?" in
+      0) shown=$((shown + 1)) ;;
+      2) synced=$((synced + 1)) ;;
+      *) skipped=$((skipped + 1)) ;;
+    esac
   done
 
   if [ "$shown" -eq 0 ]; then
@@ -331,6 +404,7 @@ check_worktree() {
     summary="$(paint "$YELLOW" "${shown} ignored")"
   fi
   [ "$skipped" -eq 0 ] || summary+=" (${skipped} skipped)"
+  [ "$synced" -eq 0 ] || summary+=" (${synced} synced)"
   printf '%s: %s\n' "$(paint "$BOLD" "$name")" "$summary"
   printf '%s' "$body"
 }

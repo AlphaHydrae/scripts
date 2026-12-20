@@ -4,6 +4,7 @@ setup() {
   SCRIPT="${BATS_TEST_DIRNAME}/../git-ignore-list"
   cd "$BATS_TEST_TMPDIR"
   export HOME="${BATS_TEST_TMPDIR}/home" XDG_CONFIG_HOME=""
+  unset SYNCED_DIRS
   mkdir "$HOME"
   export GIT_CONFIG_GLOBAL="${HOME}/.gitconfig" GIT_CONFIG_NOSYSTEM=1
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
@@ -142,6 +143,38 @@ names() {
   run "$SCRIPT" -d 0
   [ "$(names)" = "repo: 1 ignored (2 skipped)
   dist/" ]
+}
+
+@test "only counts links to synced directories" {
+  repo repo key notes secrets/ broken other
+  mkdir -p synced/notes elsewhere
+  echo key >synced/key
+  # The synced directory is reached through another link.
+  ln -s synced cloud
+  ln -s ../cloud/notes repo/notes
+  ln -s "${BATS_TEST_TMPDIR}/synced/key" repo/key
+  ln -s ../synced/missing repo/broken
+  ln -s ../elsewhere repo/other
+  mkdir repo/secrets
+  ln -s ../../synced/key repo/secrets/key
+  echo a >repo/secrets/a
+  run "$SCRIPT" --synced cloud
+  [ "$status" -eq 0 ]
+  [ "$(names)" = "$(printf '%s\n' "repo: 3 ignored (2 synced)" \
+    "  broken" "  other" "  secrets/" "    a")" ]
+  SYNCED_DIRS="/nowhere:${BATS_TEST_TMPDIR}/cloud" run "$SCRIPT" --verbose
+  [[ "$output" == *"key -> ${BATS_TEST_TMPDIR}/synced/key (synced)"* ]]
+  [[ "$output" == *"notes -> ../cloud/notes (synced)"* ]]
+  [[ "$output" == *"key -> ../../synced/key (synced)"* ]]
+}
+
+@test "counts the usual sync locations of macOS as synced" {
+  mkdir -p "${HOME}/Library/CloudStorage/Dropbox" "${HOME}/Library/Mobile Documents/x"
+  repo repo dropbox icloud
+  ln -s "${HOME}/Library/CloudStorage/Dropbox" repo/dropbox
+  ln -s "${HOME}/Library/Mobile Documents/x" repo/icloud
+  run "$SCRIPT"
+  [ "$output" = "repo: nothing ignored (2 synced)" ]
 }
 
 @test "names repositories inside ignored directories, which are listed on their own" {
