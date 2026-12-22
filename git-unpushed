@@ -29,7 +29,7 @@ linked worktrees included, if this machine were lost:
 
 A remote whose URL is a local path (or file://) is on this machine: its
 remote-tracking branches do not count. Remote-tracking branches are as of the
-last fetch: run \`git fetch --all --prune\` first for an exact result.
+last fetch: --fetch updates them first, for an exact result.
 
 Untracked symbolic links to what is inside a synced directory are not lost:
 they are only counted, and listed with --verbose, to be recreated. The synced
@@ -42,6 +42,12 @@ commits are on a remote, is not listed. Files that Git ignores, hooks and the
 repositories' configuration are not checked.
 
 Options:
+  -f, --fetch     first fetch the branches of each remote outside this machine
+                  into its remote-tracking branches, deleting those of branches
+                  deleted on the remote. Remotes without a fetch refspec, or
+                  with remote.<name>.skipFetchAll, are left out. A repository
+                  that cannot be fetched is checked as of its last fetch, and
+                  marked "not fetched". Git asks for no credentials.
   -q, --quiet     list only the repositories with something to lose
   -v, --verbose   list the files, stashes and commits that would be lost
       --synced DIR
@@ -61,6 +67,7 @@ if [ -n "${SYNCED_DIRS:-}" ]; then
   IFS=: read -r -a extra_synced <<<"$SYNCED_DIRS"
   synced_dirs+=("${extra_synced[@]}")
 fi
+fetch=""
 quiet=""
 verbose=""
 use_color=""
@@ -74,6 +81,7 @@ while [ $# -gt 0 ]; do
       usage
       exit 0
       ;;
+    -f | --fetch) fetch=1 ;;
     -q | --quiet) quiet=1 ;;
     -v | --verbose) verbose=1 ;;
     --no-color) use_color="" ;;
@@ -198,12 +206,32 @@ is_local_url() {
   esac
 }
 
+# Updates the remote-tracking branches of each remote outside this machine that
+# git fetch --all would fetch, with an explicit refspec, so that --prune only
+# deletes remote-tracking branches. Arguments: <git dir>.
+fetch_remotes() {
+  local dir="$1" remotes remote url status=0
+  remotes="$(git --git-dir="$dir" remote)" || return 1
+  for remote in $remotes; do
+    url="$(git --git-dir="$dir" remote get-url "$remote")" || return 1
+    is_local_url "$url" && continue
+    git --git-dir="$dir" config --get-all "remote.${remote}.fetch" >/dev/null || continue
+    [ "$(git --git-dir="$dir" config --type=bool --get "remote.${remote}.skipFetchAll")" != true ] ||
+      continue
+    GIT_TERMINAL_PROMPT=0 git --git-dir="$dir" fetch --quiet --prune --no-tags \
+      --no-write-fetch-head "$remote" "+refs/heads/*:refs/remotes/${remote}/*" </dev/null ||
+      status=1
+  done
+  return "$status"
+}
+
 # Prints a report: "<name>: <items>", then its details with --verbose. Arguments:
 # <name> <items> <details>, where the items are separated by newlines. Uses
-# synced and synced_details.
+# synced, synced_details and unfetched.
 report() {
   local name="$1" items="$2" details="$3" line="" item note=""
   [ "$synced" -eq 0 ] || note=" (${synced} synced)"
+  [ -z "$unfetched" ] || note="${note} (not fetched)"
   if [ -z "$items" ]; then
     [ -z "$quiet" ] || return 0
     printf '%s: %s%s\n' "$name" "$(paint "$GREEN" "nothing to lose")" "$note"
@@ -404,8 +432,13 @@ check_worktree() {
 # [<refs only>].
 check_repo() {
   local dir="$1" refs_only="${2:-}" items="" details="" main="" name worktrees
-  local line worktree bare synced=0 synced_details=""
+  local line worktree bare synced=0 synced_details="" unfetched=""
   local -a linked=()
+
+  if [ -n "$fetch" ] && ! fetch_remotes "$dir"; then
+    error "cannot fetch every remote of ${dir}: checked as of its last fetch"
+    unfetched=1
+  fi
 
   if [ -n "$refs_only" ]; then
     check_refs "$dir" || {
@@ -463,6 +496,8 @@ check_repo() {
   }
   report "$name" "$items" "$details"
 
+  # The refs, which were fetched or not, are only checked above.
+  unfetched=""
   for worktree in "${linked[@]}"; do
     items=""
     details=""

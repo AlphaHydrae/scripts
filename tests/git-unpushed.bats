@@ -7,10 +7,12 @@ setup() {
   unset SYNCED_DIRS
   export GIT_AUTHOR_NAME=Test GIT_AUTHOR_EMAIL=test@example.com
   export GIT_COMMITTER_NAME=Test GIT_COMMITTER_EMAIL=test@example.com
-  # Submodules from a local path.
-  export GIT_CONFIG_COUNT=2 GIT_CONFIG_KEY_0=protocol.file.allow \
+  # Submodules from a local path, and remotes of the ext transport (see
+  # forge_remote).
+  export GIT_CONFIG_COUNT=3 GIT_CONFIG_KEY_0=protocol.file.allow \
     GIT_CONFIG_VALUE_0=always GIT_CONFIG_KEY_1=init.defaultBranch \
-    GIT_CONFIG_VALUE_1=main
+    GIT_CONFIG_VALUE_1=main GIT_CONFIG_KEY_2=protocol.ext.allow \
+    GIT_CONFIG_VALUE_2=always
 }
 
 # Creates repository <dir> with one commit, on a remote outside this machine.
@@ -301,6 +303,57 @@ commit() {
   git -C repo/sub update-ref refs/remotes/origin/main HEAD
   run "$SCRIPT" repo
   [[ "$output" == *"repo: 1 uncommitted"* ]]
+}
+
+# Gives repository <dir> a remote <name> outside this machine, as far as the
+# script can tell, which fetches from bare repository <forge> on this machine
+# (to leave out of the directories checked).
+forge_remote() {
+  git -C "$1" remote add "$2" "ext::git %s ${BATS_TEST_TMPDIR}/$3"
+}
+
+@test "fetches before checking with --fetch" {
+  pushed_repo repo
+  git -C repo remote remove origin
+  commit repo
+  git clone --quiet --bare repo forge.git
+  forge_remote repo forge forge.git
+  git -C repo checkout --quiet -b feature
+  commit repo
+  git -C repo checkout --quiet main
+  # As if the branch had been pushed, then deleted on the forge.
+  git -C repo update-ref refs/remotes/forge/feature feature
+  run "$SCRIPT" repo
+  [ "$output" = "repo: nothing to lose" ]
+  run "$SCRIPT" --fetch repo
+  [ "$status" -eq 1 ]
+  [ "$output" = "repo: feature ↑1" ]
+  [ "$(git -C repo rev-parse refs/remotes/forge/main)" = "$(git -C repo rev-parse main)" ]
+}
+
+@test "fetches no remote on this machine, or that git fetch --all leaves out" {
+  pushed_repo repo
+  git -C repo remote remove origin
+  git clone --quiet --bare repo forge.git
+  forge_remote repo skipped forge.git
+  git -C repo config remote.skipped.skipFetchAll true
+  forge_remote repo unfetched forge.git
+  git -C repo config --unset remote.unfetched.fetch
+  git -C repo remote add local "${BATS_TEST_TMPDIR}/forge.git"
+  run "$SCRIPT" --fetch repo
+  [ "$status" -eq 1 ]
+  [ "$output" = "repo: main ↑1" ]
+  [ -z "$(git -C repo for-each-ref refs/remotes/skipped refs/remotes/unfetched refs/remotes/local)" ]
+}
+
+@test "checks a repository that cannot be fetched as of its last fetch" {
+  pushed_repo repo
+  export GIT_SSH_COMMAND=false
+  pushed_repo other
+  run "$SCRIPT" --fetch
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"cannot fetch every remote of "*"/repo/.git: checked as of its last fetch"* ]]
+  [[ "$output" == *"repo: nothing to lose (not fetched)"* ]]
 }
 
 @test "lists only what would be lost with --quiet" {
