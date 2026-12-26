@@ -76,6 +76,23 @@ names() {
   [ "$output" = "repo: nothing ignored" ]
 }
 
+@test "does not list ignored directories that only hold a .DS_Store file" {
+  repo repo finder/ rebuilt/ mixed/
+  files repo/finder/.DS_Store repo/rebuilt/node_modules/m \
+    repo/mixed/.DS_Store repo/mixed/a
+  run "$SCRIPT"
+  [ "$(names)" = "repo: 2 ignored
+  mixed/
+    a
+  rebuilt/" ]
+  run "$SCRIPT" --no-skip
+  [[ "$(names)" == *"  finder/
+    .DS_Store"* ]]
+  run "$SCRIPT" --verbose
+  [[ "$(names)" == *"  finder/  (.gitignore:1: finder/)
+    .DS_Store (skipped)"* ]]
+}
+
 @test "lists the inside of ignored directories as deep as --depth says" {
   repo repo tmp/
   files repo/tmp/a/b/c repo/tmp/d

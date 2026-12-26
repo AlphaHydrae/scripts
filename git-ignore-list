@@ -44,6 +44,9 @@ $(printf '%s\n' "${DEFAULT_SKIP[*]}" | fold -s -w 76 | sed 's/ *$//; s/^/  /')
 $(display_path "$config_file") adds names, one per line (# starts a comment), or
 removes one of these with !<name>.
 
+Empty directories are not listed, nor, as long as .DS_Store is skipped, those
+that only hold a .DS_Store file (which --verbose lists).
+
 Symbolic links to what is inside a synced directory are not lost: they are only
 counted, and listed with --verbose, to be recreated. The synced directories are
 ~/Library/CloudStorage (e.g. Dropbox, Google Drive and OneDrive),
@@ -347,8 +350,13 @@ add_inside() {
 # Lists the ignored files of <worktree>.
 check_worktree() {
   local worktree="$1" name entry status=0 summary source line pattern i
-  local -a paths=() rules=()
+  local -a paths=() rules=() negligible=()
   local body="" shown=0 skipped=0 synced=0
+
+  # The Finder leaves this file in directories that are otherwise empty.
+  if [ -z "$verbose" ] && is_skipped .DS_Store; then
+    negligible=(! '(' -type f -name .DS_Store ')')
+  fi
 
   name="$(display "$worktree")"
   # Paths that a rule ignores, wherever they are (git ls-files misses those in
@@ -366,7 +374,7 @@ check_worktree() {
     # listed.
     if [ "${entry%/}" != "$entry" ] &&
       [ -z "$(cd -- "${worktree}/${entry}" 2>/dev/null &&
-        find . -mindepth 1 -print -quit 2>/dev/null)" ] &&
+        find . -mindepth 1 "${negligible[@]}" -print -quit 2>/dev/null)" ] &&
       readable "${worktree}/${entry}"; then
       continue
     fi
