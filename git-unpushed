@@ -435,6 +435,13 @@ check_repo() {
   local line worktree bare synced=0 synced_details="" unfetched=""
   local -a linked=()
 
+  # The repository of a submodule that is not checked out may still have a
+  # worktree configured, and every Git command fails if it does not exist. Any
+  # directory that exists does in its place: the refs do not depend on it.
+  if [ -n "$refs_only" ]; then
+    local -x GIT_WORK_TREE="$dir"
+  fi
+
   if [ -n "$fetch" ] && ! fetch_remotes "$dir"; then
     error "cannot fetch every remote of ${dir}: checked as of its last fetch"
     unfetched=1

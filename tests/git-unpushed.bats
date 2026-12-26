@@ -292,6 +292,31 @@ commit() {
   [ "${#lines[@]}" -eq 2 ]
 }
 
+@test "checks submodules whose worktree was deleted" {
+  pushed_repo sub
+  pushed_repo repo
+  git -C repo submodule --quiet add "$BATS_TEST_TMPDIR/sub" group/sub
+  git -C repo commit --quiet -m submodule
+  git -C repo update-ref refs/remotes/origin/main HEAD
+  git -C repo/group/sub remote remove origin
+  git clone --quiet --bare sub forge.git
+  forge_remote repo/group/sub origin forge.git
+  commit repo/group/sub
+  rm -r repo/group
+  git -C repo update-index --assume-unchanged group/sub
+  run "$SCRIPT" repo
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "repo: nothing to lose" ]
+  [ "${lines[1]}" = "repo/.git/modules/group/sub (submodule not checked out): main ↑2" ]
+  [ "${#lines[@]}" -eq 2 ]
+  # Fetching works too: the first commit is on the remote.
+  git -C repo remote remove origin
+  run "$SCRIPT" --fetch repo
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"repo/.git/modules/group/sub (submodule not checked out): main ↑1"* ]]
+  [[ "$output" != *"not fetched"* ]]
+}
+
 @test "reports a submodule moved to another commit" {
   pushed_repo sub
   pushed_repo repo
