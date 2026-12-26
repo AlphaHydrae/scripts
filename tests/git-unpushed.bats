@@ -403,6 +403,62 @@ forge_remote() {
   [[ "$output" == *"1 tag ↑1"* ]]
 }
 
+@test "fetches only repositories with commits at risk with --auto-fetch" {
+  # Every fetch would fail.
+  export GIT_SSH_COMMAND=false
+  pushed_repo changed
+  touch changed/file
+  pushed_repo pushed
+  pushed_repo stashed
+  echo content >stashed/file
+  git -C stashed stash --quiet --include-untracked
+  run "$SCRIPT" --auto-fetch
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "changed: 1 untracked" ]
+  [ "${lines[1]}" = "pushed: nothing to lose" ]
+  [ "${lines[2]}" = "stashed: 1 stashed" ]
+  [ "${#lines[@]}" -eq 3 ]
+  commit pushed
+  run "$SCRIPT" --auto-fetch
+  [ "$status" -eq 2 ]
+  [[ "$output" == *"cannot fetch every remote of "*"/pushed/.git: "* ]]
+  [[ "$output" == *"pushed: main ↑1 (not fetched)"* ]]
+  [[ "$output" == *"stashed: 1 stashed"* ]]
+  [[ "$output" != *"stashed: 1 stashed (not fetched)"* ]]
+  run "$SCRIPT" --fetch --auto-fetch changed
+  [[ "$output" == *"changed: 1 untracked (not fetched)"* ]]
+}
+
+@test "leaves out what is on a remote after all with --auto-fetch" {
+  local repo
+  for repo in branch tag blob detached; do
+    pushed_repo "$repo"
+    git -C "$repo" remote remove origin
+    git clone --quiet --bare "$repo" "forges/${repo}.git"
+    forge_remote "$repo" forge "forges/${repo}.git"
+    git -C "$repo" update-ref refs/remotes/forge/main main
+  done
+  commit branch
+  git -C branch push --quiet "${BATS_TEST_TMPDIR}/forges/branch.git" main
+  git -C tag checkout --quiet --detach
+  commit tag
+  git -C tag tag v1
+  git -C tag push --quiet "${BATS_TEST_TMPDIR}/forges/tag.git" v1
+  git -C tag checkout --quiet main
+  git -C blob tag key "$(echo content | git -C blob hash-object -w --stdin)"
+  git -C blob push --quiet "${BATS_TEST_TMPDIR}/forges/blob.git" key
+  git -C detached checkout --quiet --detach
+  commit detached
+  git -C detached push --quiet "${BATS_TEST_TMPDIR}/forges/detached.git" \
+    HEAD:refs/heads/feature
+  run "$SCRIPT" branch tag blob detached
+  [ "$status" -eq 1 ]
+  [[ "$output" != *"nothing to lose"* ]]
+  run "$SCRIPT" --auto-fetch --quiet branch tag blob detached
+  [ "$status" -eq 0 ]
+  [ "$output" = "" ]
+}
+
 @test "fetches no remote on this machine, or that git fetch --all leaves out" {
   pushed_repo repo
   git -C repo remote remove origin

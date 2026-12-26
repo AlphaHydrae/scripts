@@ -29,7 +29,8 @@ linked worktrees included, if this machine were lost:
 
 A remote whose URL is a local path (or file://) is on this machine: its
 remote-tracking branches do not count. Remote-tracking branches are as of the
-last fetch: --fetch updates them first, for an exact result.
+last fetch: --fetch updates them first, for an exact result, and --auto-fetch
+only where commits seem to be on no remote.
 
 Untracked symbolic links to what is inside a synced directory are not lost:
 they are only counted, and listed with --verbose, to be recreated. The synced
@@ -38,7 +39,7 @@ OneDrive), ~/Library/Mobile Documents (iCloud Drive), those of the SYNCED_DIRS
 environment variable (separated by colons), and those of --synced.
 
 Tags are only checked for their commits: a tag that was never pushed, but whose
-commits are on a remote, is not listed. Without --fetch, a tag that was pushed
+commits are on a remote, is not listed. Without a fetch, a tag that was pushed
 is listed if its commits are on no remote-tracking branch, since Git does not
 record which tags are on a remote. Files that Git ignores, hooks and the
 repositories' configuration are not checked.
@@ -52,6 +53,12 @@ Options:
                   remote.<name>.skipFetchAll, are left out. A repository that
                   cannot be fetched is checked as of its last fetch, and marked
                   "not fetched". Git asks for no credentials.
+      --auto-fetch
+                  like --fetch, but only for the repositories that hold commits
+                  or tags at risk as of their last fetch, to leave out what is
+                  on a remote after all. Faster, but a branch deleted on the
+                  remote since the last fetch still counts as pushed in the
+                  others. --fetch takes precedence.
   -q, --quiet     list only the repositories with something to lose
   -v, --verbose   list the files, stashes and commits that would be lost
       --synced DIR
@@ -71,6 +78,7 @@ if [ -n "${SYNCED_DIRS:-}" ]; then
   IFS=: read -r -a extra_synced <<<"$SYNCED_DIRS"
   synced_dirs+=("${extra_synced[@]}")
 fi
+# Repositories to fetch: "all", "auto" (see needs_fetch), or none if empty.
 fetch=""
 quiet=""
 verbose=""
@@ -85,7 +93,8 @@ while [ $# -gt 0 ]; do
       usage
       exit 0
       ;;
-    -f | --fetch) fetch=1 ;;
+    -f | --fetch) fetch=all ;;
+    --auto-fetch) fetch="${fetch:-auto}" ;;
     -q | --quiet) quiet=1 ;;
     -v | --verbose) verbose=1 ;;
     --no-color) use_color="" ;;
@@ -210,6 +219,39 @@ is_local_url() {
   esac
 }
 
+# Finds the refs whose commits are safe: the remote-tracking branches of the
+# remotes outside this machine. Sets safe to the arguments that select them, and
+# safe_prefixes to the prefixes of their names. Arguments: <git dir>.
+find_safe() {
+  local dir="$1" remotes remote url
+  safe=()
+  safe_prefixes=()
+  remotes="$(git --git-dir="$dir" remote)" || return 1
+  for remote in $remotes; do
+    url="$(git --git-dir="$dir" remote get-url "$remote")" || return 1
+    is_local_url "$url" && continue
+    safe+=("--glob=refs/remotes/${remote}/*")
+    safe_prefixes+=("refs/remotes/${remote}/")
+  done
+}
+
+# Whether a fetch could show that something is on a remote after all: commits
+# that are on none as of the last fetch (stashes aside, which are never pushed),
+# detached HEADs of every worktree included, or tags of something other than a
+# commit. Fails on errors, which the checks report. Arguments: <git dir>.
+needs_fetch() {
+  local dir="$1" found
+  local -a safe=() safe_prefixes=()
+  find_safe "$dir" 2>/dev/null || return 1
+  found="$(git --git-dir="$dir" rev-list -n 1 --exclude=refs/stash --all \
+    --not "${safe[@]}" 2>/dev/null)" || return 1
+  [ -z "$found" ] || return 0
+  found="$(git --git-dir="$dir" for-each-ref \
+    --format='%(objecttype):%(*objecttype)' refs/tags 2>/dev/null |
+    grep -vxE 'commit:|tag:commit')"
+  [ -n "$found" ]
+}
+
 # Updates the remote-tracking branches of each remote outside this machine that
 # git fetch --all would fetch, with an explicit refspec, so that --prune only
 # deletes remote-tracking branches. Appends the tags of these remotes to
@@ -295,17 +337,11 @@ pushed_tags() {
 # Repository-wide state: refs and stashes. Appends to items and details. Uses
 # remote_tags. Arguments: <git dir>.
 check_refs() {
-  local dir="$1" remotes remote url refs ref symref type peeled prefix
+  local dir="$1" refs ref symref type peeled prefix
   local count name commits stashes pushed
   local -a safe=() safe_prefixes=()
 
-  remotes="$(git --git-dir="$dir" remote)" || return 1
-  for remote in $remotes; do
-    url="$(git --git-dir="$dir" remote get-url "$remote")" || return 1
-    is_local_url "$url" && continue
-    safe+=("--glob=refs/remotes/${remote}/*")
-    safe_prefixes+=("refs/remotes/${remote}/")
-  done
+  find_safe "$dir" || return 1
   pushed="$(pushed_tags "$dir")" || return 1
   while IFS= read -r ref; do
     [ -z "$ref" ] || safe+=("$ref")
@@ -470,9 +506,11 @@ check_repo() {
     local -x GIT_WORK_TREE="$dir"
   fi
 
-  if [ -n "$fetch" ] && ! fetch_remotes "$dir"; then
-    error "cannot fetch every remote of ${dir}: checked as of its last fetch"
-    unfetched=1
+  if [ "$fetch" = all ] || { [ "$fetch" = auto ] && needs_fetch "$dir"; }; then
+    fetch_remotes "$dir" || {
+      error "cannot fetch every remote of ${dir}: checked as of its last fetch"
+      unfetched=1
+    }
   fi
 
   if [ -n "$refs_only" ]; then
