@@ -38,16 +38,20 @@ OneDrive), ~/Library/Mobile Documents (iCloud Drive), those of the SYNCED_DIRS
 environment variable (separated by colons), and those of --synced.
 
 Tags are only checked for their commits: a tag that was never pushed, but whose
-commits are on a remote, is not listed. Files that Git ignores, hooks and the
+commits are on a remote, is not listed. Without --fetch, a tag that was pushed
+is listed if its commits are on no remote-tracking branch, since Git does not
+record which tags are on a remote. Files that Git ignores, hooks and the
 repositories' configuration are not checked.
 
 Options:
   -f, --fetch     first fetch the branches of each remote outside this machine
                   into its remote-tracking branches, deleting those of branches
-                  deleted on the remote. Remotes without a fetch refspec, or
-                  with remote.<name>.skipFetchAll, are left out. A repository
-                  that cannot be fetched is checked as of its last fetch, and
-                  marked "not fetched". Git asks for no credentials.
+                  deleted on the remote. Tags that are the same on such a remote
+                  count as pushed, with their commits: they are compared, not
+                  fetched. Remotes without a fetch refspec, or with
+                  remote.<name>.skipFetchAll, are left out. A repository that
+                  cannot be fetched is checked as of its last fetch, and marked
+                  "not fetched". Git asks for no credentials.
   -q, --quiet     list only the repositories with something to lose
   -v, --verbose   list the files, stashes and commits that would be lost
       --synced DIR
@@ -208,9 +212,10 @@ is_local_url() {
 
 # Updates the remote-tracking branches of each remote outside this machine that
 # git fetch --all would fetch, with an explicit refspec, so that --prune only
-# deletes remote-tracking branches. Arguments: <git dir>.
+# deletes remote-tracking branches. Appends the tags of these remotes to
+# remote_tags. Arguments: <git dir>.
 fetch_remotes() {
-  local dir="$1" remotes remote url status=0
+  local dir="$1" remotes remote url tags status=0
   remotes="$(git --git-dir="$dir" remote)" || return 1
   for remote in $remotes; do
     url="$(git --git-dir="$dir" remote get-url "$remote")" || return 1
@@ -219,8 +224,13 @@ fetch_remotes() {
     [ "$(git --git-dir="$dir" config --type=bool --get "remote.${remote}.skipFetchAll")" != true ] ||
       continue
     GIT_TERMINAL_PROMPT=0 git --git-dir="$dir" fetch --quiet --prune --no-tags \
-      --no-write-fetch-head "$remote" "+refs/heads/*:refs/remotes/${remote}/*" </dev/null ||
+      --no-write-fetch-head "$remote" "+refs/heads/*:refs/remotes/${remote}/*" </dev/null &&
+      tags="$(GIT_TERMINAL_PROMPT=0 git --git-dir="$dir" ls-remote --tags --refs \
+        "$remote" </dev/null)" || {
       status=1
+      continue
+    }
+    [ -z "$tags" ] || remote_tags+="${tags}"$'\n'
   done
   return "$status"
 }
@@ -271,11 +281,22 @@ group() {
   fi
 }
 
-# Repository-wide state: refs and stashes. Appends to items and details.
-# Arguments: <git dir>.
+# Prints the refs of the repository's tags that are in remote_tags, pointing to
+# the same object. Arguments: <git dir>.
+pushed_tags() {
+  local dir="$1" tags
+  [ -n "$remote_tags" ] || return 0
+  tags="$(git --git-dir="$dir" for-each-ref \
+    --format='%(objectname)%09%(refname)' refs/tags)" || return 1
+  LC_ALL=C comm -12 <(printf '%s\n' "$tags" | LC_ALL=C sort -u) \
+    <(printf '%s' "$remote_tags" | LC_ALL=C sort -u) | cut -f 2
+}
+
+# Repository-wide state: refs and stashes. Appends to items and details. Uses
+# remote_tags. Arguments: <git dir>.
 check_refs() {
   local dir="$1" remotes remote url refs ref symref type peeled prefix
-  local count name commits stashes
+  local count name commits stashes pushed
   local -a safe=() safe_prefixes=()
 
   remotes="$(git --git-dir="$dir" remote)" || return 1
@@ -285,6 +306,11 @@ check_refs() {
     safe+=("--glob=refs/remotes/${remote}/*")
     safe_prefixes+=("refs/remotes/${remote}/")
   done
+  pushed="$(pushed_tags "$dir")" || return 1
+  while IFS= read -r ref; do
+    [ -z "$ref" ] || safe+=("$ref")
+  done <<<"$pushed"
+  pushed=$'\n'"${pushed}"$'\n'
 
   refs="$(git --git-dir="$dir" for-each-ref \
     --format='%(refname):%(symref):%(objecttype):%(*objecttype)')" || return 1
@@ -316,6 +342,7 @@ check_refs() {
 
     type="${peeled:-$type}"
     if [ "$type" != commit ]; then
+      case "$pushed" in *$'\n'"${ref}"$'\n'*) continue ;; esac
       items+="${name} (a ${type})"$'\n'
       details+="  ${name}: points to a ${type}"$'\n'
       continue
@@ -433,6 +460,7 @@ check_worktree() {
 check_repo() {
   local dir="$1" refs_only="${2:-}" items="" details="" main="" name worktrees
   local line worktree bare synced=0 synced_details="" unfetched=""
+  local remote_tags=""
   local -a linked=()
 
   # The repository of a submodule that is not checked out may still have a

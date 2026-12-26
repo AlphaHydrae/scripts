@@ -356,6 +356,53 @@ forge_remote() {
   [ "$(git -C repo rev-parse refs/remotes/forge/main)" = "$(git -C repo rev-parse main)" ]
 }
 
+@test "counts the tags of remotes, and their commits, as pushed with --fetch" {
+  pushed_repo repo
+  git -C repo remote remove origin
+  git clone --quiet --bare repo forge.git
+  forge_remote repo forge forge.git
+  # Tags of commits that are on no branch, as when it was deleted.
+  git -C repo checkout --quiet --detach
+  commit repo
+  git -C repo tag light
+  commit repo
+  git -C repo tag -a -m annotated annotated
+  git -C repo tag blob "$(echo content | git -C repo hash-object -w --stdin)"
+  git -C repo push --quiet "${BATS_TEST_TMPDIR}/forge.git" --tags
+  git -C repo checkout --quiet main
+  run "$SCRIPT" --fetch repo
+  [ "$status" -eq 0 ]
+  [ "$output" = "repo: nothing to lose" ]
+  # Without a fetch, which tags are on the remote is unknown.
+  run "$SCRIPT" repo
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"2 tags ↑2"* ]]
+  # A tag that was never pushed, and one that is not the same on the remote.
+  git -C repo checkout --quiet annotated
+  commit repo
+  git -C repo tag unpushed
+  commit repo
+  git -C repo tag --force light
+  git -C repo checkout --quiet main
+  run "$SCRIPT" --fetch --verbose repo
+  [ "$status" -eq 1 ]
+  [ "${lines[0]}" = "repo: 2 tags ↑2" ]
+  [ "${lines[1]}" = "  tag light: 2 commit(s) on no remote" ]
+  [ "${lines[2]}" = "  tag unpushed: 1 commit(s) on no remote" ]
+  [ "${#lines[@]}" -eq 3 ]
+}
+
+@test "does not count the tags of remotes on this machine as pushed" {
+  pushed_repo repo
+  git clone --quiet --bare repo local.git
+  git -C repo remote set-url origin "${BATS_TEST_TMPDIR}/local.git"
+  git -C repo tag v1
+  git -C repo push --quiet origin v1
+  run "$SCRIPT" --fetch repo
+  [ "$status" -eq 1 ]
+  [[ "$output" == *"1 tag ↑1"* ]]
+}
+
 @test "fetches no remote on this machine, or that git fetch --all leaves out" {
   pushed_repo repo
   git -C repo remote remove origin
